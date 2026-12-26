@@ -7,6 +7,7 @@
 #include <helpers/TxtDataHelpers.h>
 
 #include "AdvertLimiter.h"
+#include "BatteryGate.h"
 #include "ChannelKey.h"
 #include "FilterStats.h"
 #include "FlowLimiter.h"
@@ -112,6 +113,11 @@ class Filter {
   PqCounters _pqc;
   Pq::LoginSweep _sweep;
   Pq::DeadTargets _dead;
+  Pq::DeadTargets _dead_txt{true};   // the same for flooded direct messages
+  FlowLimiter _unknown;              // flow budget of channels without a key here (group class only)
+  BatteryGate _low;                  // low-battery state; "suspended" = stricter filtering on
+  uint32_t _uptime = 0;              // from the last battery sample
+  bool _profile_applied = false;     // tells MyMesh to apply the power side of the profile
   Pq::AdvertClock _aclock;
   Pq::DiscoverGate _discover;
   uint32_t _key_last[PQ_KEY_COUNT];
@@ -127,6 +133,10 @@ class Filter {
   bool pqEarly(const mesh::Packet *packet);
   bool pqFlood(const mesh::Packet *packet, uint8_t type);
   void pqRelayed(const mesh::Packet *packet, uint8_t type);
+  bool knownChannel(const mesh::Packet *packet);
+  bool hashOnlyHit(const mesh::Packet *packet, const char *name, const uint8_t *secret);
+  bool isLow() const { return _pq.lowbat_mv != 0 && _low.isSuspended(); }
+  void initUnknown() { _unknown.configure(FLOW_GROUP, _pq.unknown_burst, _pq.unknown_secs); }
   bool resolveChannelKey(const char *name, mesh::GroupChannel *gc) const;
   void resolvePqChannels();
   void resetPq();
@@ -137,6 +147,12 @@ class Filter {
   void formatKeys(char *reply) const;
   void formatScopes(char *reply) const;
   void formatOnly(char *reply) const;
+  void formatPqStats(char *reply) const;
+  void formatPower(char *reply) const;
+  void formatLowbat(char *reply) const;
+  void formatUnknown(char *reply) const;
+  void handleScopeCommand(FILESYSTEM *fs, const char **parts, int n, char *reply);
+  void handleDeadTxtCommand(FILESYSTEM *fs, const char **parts, int n, char *reply);
 
   // Every drop funnels through here so dry-run and the airtime estimate apply
   // to every reason alike. Returns the forwarding verdict.
@@ -209,6 +225,7 @@ public:
   void resetStats(void) {
     _cnt.reset();
     _pqc = PqCounters();
+    _low.clearStats();
   }
   // The region the packet about to be checked arrived in ("*" for an
   // unscoped flood), or nullptr; MyMesh sets it just before allowPacketForward.
@@ -219,6 +236,17 @@ public:
   // fresh install when enabled, or by `filter profile apply`.
   void applyProfile();
   void setFreshProfile(bool on) { _fresh_profile = on; }
+  // True once after the profile was applied: MyMesh then sets the node
+  // settings that belong to it (power saving, GPS period).
+  bool takeProfileApplied() {
+    bool was = _profile_applied;
+    _profile_applied = false;
+    return was;
+  }
+  // Low-battery filtering: MyMesh feeds a reading every
+  // BatteryGate::SAMPLE_INTERVAL_MS while this is on.
+  bool wantsBattery() const { return _pq.lowbat_mv != 0; }
+  void sampleBattery(uint16_t mv, uint32_t uptime_secs);
   bool allowPacketForward(const mesh::Packet *packet);
   bool hasPriority(const mesh::Packet *packet);
   static bool srcHash(const mesh::Packet *packet, uint8_t *out);

@@ -135,6 +135,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks
   uint8_t dc_gate_level;              // current number of outer layers gated (0 = none)
   BatteryGate bat_gate;               // low-battery relay suspension (state + counters)
   unsigned long next_bat_gate_check;  // battery gate: next battery reading
+  unsigned long next_lowbat_check;    // PQ-mesh low-battery filtering: next battery reading
+  void applyPowerProfile(char* reply);   // PQ-mesh: the node settings of the recommended profile
 
   uint32_t getUptimeSecs() const { return (uint32_t)(uptime_millis / 1000); }
   // set/get bat.gate[.cut|.resume|.status]; false when `command` is not one of them

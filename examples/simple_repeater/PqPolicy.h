@@ -33,6 +33,8 @@
 #define PQ_CHANNEL_ONLY        8      // channels the allowlist keeps
 #define PQ_CHANNEL_NAME        24
 #define PQ_SCOPE_LIST          32
+#define PQ_TX_MA               120    // TX current assumed by `filter stats power` until set
+#define PQ_TX_MA_MAX           2000
 
 #if defined(STM32_PLATFORM)
   #define PQ_SWEEP_SLOTS       8
@@ -60,7 +62,8 @@ struct PqKeyRule {
 };
 
 // One per-channel scope rule. `scopes` is a comma list of region names; "*"
-// stands for unscoped floods, "none" for no scope at all (channel blocked).
+// stands for unscoped floods, "scoped" for any named region (so only unscoped
+// floods are dropped), "none" for no scope at all (channel blocked).
 struct PqChannelRule {
   char name[PQ_CHANNEL_NAME];   // Public, #name or a watch-list label
   char scopes[PQ_SCOPE_LIST];
@@ -85,6 +88,17 @@ struct PqPrefs {
   char channel_only[PQ_CHANNEL_ONLY][PQ_CHANNEL_NAME] = {};
   uint8_t advert_time = false;          // drop replayed and future-dated adverts
   uint16_t advert_skew_mins = 60;
+  // pq3.2, appended in this order
+  uint8_t channel_rule_hash[PQ_CHANNEL_RULES] = {};   // per channel_rules slot: match on the hash byte alone
+  uint8_t dead_flood_only = false;      // dead_after looks at flooded requests only
+  uint8_t txt_after = 0;                // flooded direct messages without an answer, 0 = off
+  uint16_t txt_mins = 60;               // ... counted over this many minutes
+  uint16_t txt_probe = 30;              // a dead pair passes one message per this many minutes
+  uint8_t unknown_burst = 0;            // own flow budget for channels without a key here, 0 = as `group`
+  uint16_t unknown_secs = 600;
+  uint16_t lowbat_mv = 0;               // stricter filtering below this, 0 = off
+  uint16_t lowbat_resume = 0;
+  uint16_t tx_ma = 0;                   // TX current for the energy estimate, 0 = PQ_TX_MA
 };
 
 // Counters, kept apart from FilterStat::Counters; reset with the others.
@@ -99,6 +113,10 @@ struct PqCounters {
   uint32_t channel_only = 0;
   uint32_t advert_replay = 0;
   uint32_t advert_future = 0;
+  uint32_t dead_txt = 0;
+  uint32_t unknown = 0;
+  uint32_t lowbat = 0;
+  uint32_t hash_pass = 0;   // known channels a hash-only rule let through
 };
 
 namespace Pq {
@@ -286,7 +304,8 @@ namespace Pq {
 
   // ---- dead-target suppression -------------------------------------------------
 
-  // Counts requests that see no reply. A request or login flow A->B whose last
+  // Counts requests that see no reply (or, built with `txt`, direct messages
+  // that see no answer). A request or login flow A->B whose last
   // `after` requests saw nothing come back from B to A is held to one request
   // per `mins`; any reply heard from B to A clears it at once.
   class DeadTargets {
@@ -294,11 +313,19 @@ namespace Pq {
       uint8_t src, dst, used, unanswered;
       uint32_t last_req;     // last request seen, for forgetting quiet flows
       uint32_t last_pass;    // last request let through while dead
+      uint32_t first;        // start of the counting window
     };
     Slot _s[PQ_DEAD_SLOTS];
+    bool _txt;
 
-    static bool requestIds(const mesh::Packet* p, uint8_t* src, uint8_t* dst) {
+    bool requestIds(const mesh::Packet* p, uint8_t* src, uint8_t* dst) const {
       uint8_t t = p->getPayloadType();
+      if (_txt) {
+        if (t != PAYLOAD_TYPE_TXT_MSG || p->payload_len < 2) return false;
+        *dst = p->payload[0];
+        *src = p->payload[1];
+        return true;
+      }
       if (t == PAYLOAD_TYPE_REQ && p->payload_len >= 2) { *dst = p->payload[0]; *src = p->payload[1]; return true; }
       if (t == PAYLOAD_TYPE_ANON_REQ && p->payload_len >= 2) { *dst = p->payload[0]; *src = p->payload[1]; return true; }
       return false;
@@ -312,7 +339,7 @@ namespace Pq {
     }
 
   public:
-    DeadTargets() { clear(); }
+    explicit DeadTargets(bool txt = false) : _txt(txt) { clear(); }
     void clear() { memset(_s, 0, sizeof(_s)); }
 
     int dead(uint8_t after) const {
@@ -331,8 +358,9 @@ namespace Pq {
     }
 
     // True = drop this request: its flow is dead and already had its one
-    // request this window.
-    bool over(const mesh::Packet* p, uint8_t after, uint16_t mins, uint32_t now) {
+    // request this window. With `count_mins`, only packets within that many
+    // minutes of each other add up; a flow already dead stays dead.
+    bool over(const mesh::Packet* p, uint8_t after, uint16_t mins, uint32_t now, uint16_t count_mins = 0) {
       uint8_t src, dst;
       if (after == 0 || !requestIds(p, &src, &dst)) return false;
       Slot* s = find(src, dst);
@@ -352,6 +380,10 @@ namespace Pq {
         s->dst = dst;
         s->used = 1;
       }
+      if (count_mins > 0 && s->unanswered < after && (uint32_t)(now - s->first) >= (uint32_t)count_mins * 60000UL) {
+        s->unanswered = 0;
+      }
+      if (s->unanswered == 0) s->first = now;
       s->last_req = now;
       if (s->unanswered >= after) {
         uint32_t window = (uint32_t)mins * 60000UL;
@@ -458,7 +490,24 @@ namespace Pq {
 
   // ---- channel scope lists -------------------------------------------------------
 
-  // `list`: comma list of region names; "*" = unscoped; "none" = nothing.
+  // A channel hash byte typed as two hex digits ("62"); `canon` (3 bytes, may
+  // be null) receives it in upper case.
+  inline bool parseHashByte(const char* s, uint8_t* out, char* canon = nullptr) {
+    if (s == nullptr || strlen(s) != 2) return false;
+    uint8_t v = 0;
+    for (int i = 0; i < 2; i++) {
+      char c = s[i];
+      int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+      if (d < 0) return false;
+      v = (uint8_t)((v << 4) | d);
+    }
+    if (out) *out = v;
+    if (canon) snprintf(canon, 3, "%02X", v);
+    return true;
+  }
+
+  // `list`: comma list of region names; "*" = unscoped; "scoped" = any named
+  // region; "none" = nothing.
   // `region`: the packet's region name ("*" for an unscoped flood).
   inline bool scopeAllowed(const char* list, const char* region) {
     if (list == nullptr || list[0] == '\0') return true;   // no rule
@@ -469,6 +518,7 @@ namespace Pq {
       const char* e = strchr(p, ',');
       size_t l = e ? (size_t)(e - p) : strlen(p);
       if (l == rl && strncmp(p, region, l) == 0) return true;
+      if (l == 6 && strncmp(p, "scoped", 6) == 0 && strcmp(region, "*") != 0) return true;
       if (!e) break;
       p = e + 1;
     }
@@ -496,11 +546,18 @@ namespace Pq {
     }
   }
 
-  inline int findChannelRule(const PqChannelRule* rules, const char* name) {
+  // A channel may have one rule by key and one by hash byte.
+  inline int findChannelRule(const PqPrefs& prefs, const char* name, bool hash) {
     for (int i = 0; i < PQ_CHANNEL_RULES; i++) {
-      if (rules[i].name[0] != '\0' && strcmp(rules[i].name, name) == 0) return i;
+      const PqChannelRule& r = prefs.channel_rules[i];
+      if (r.name[0] != '\0' && (prefs.channel_rule_hash[i] != 0) == hash && strcmp(r.name, name) == 0) return i;
     }
     return -1;
+  }
+
+  // Tenths of a mAh spent transmitting for `air_ms` at `ma`.
+  inline uint32_t txDeciMah(uint32_t air_ms, uint16_t ma) {
+    return (uint32_t)((uint64_t)air_ms * ma / 360000ULL);
   }
 
   // Splits a comma list of channel names into the allowlist; false when a name
@@ -546,5 +603,15 @@ namespace Pq {
     for (int i = 0; i < PQ_CHANNEL_ONLY; i++) p.channel_only[i][PQ_CHANNEL_NAME - 1] = '\0';
     p.advert_time = p.advert_time ? 1 : 0;
     if (p.advert_skew_mins < 1 || p.advert_skew_mins > PQ_MAX_MINUTES) p.advert_skew_mins = 60;
+    for (int i = 0; i < PQ_CHANNEL_RULES; i++) p.channel_rule_hash[i] = p.channel_rule_hash[i] ? 1 : 0;
+    p.dead_flood_only = p.dead_flood_only ? 1 : 0;
+    if (p.txt_mins < 1 || p.txt_mins > PQ_MAX_MINUTES) p.txt_mins = 60;
+    if (p.txt_probe < 1 || p.txt_probe > PQ_MAX_MINUTES) p.txt_probe = 30;
+    if (p.unknown_secs < 1 || p.unknown_secs > 3600) p.unknown_secs = 600;
+    if (p.lowbat_mv != 0 && (p.lowbat_mv < 2000 || p.lowbat_resume > 30000 || p.lowbat_resume <= p.lowbat_mv)) {
+      p.lowbat_mv = 0;
+      p.lowbat_resume = 0;
+    }
+    if (p.tx_ma > PQ_TX_MA_MAX) p.tx_ma = 0;
   }
 }

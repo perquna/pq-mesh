@@ -268,12 +268,14 @@ public:
     return true;
   }
 
-  FlowResult check(const mesh::Packet* p, uint32_t now, bool trusted = false) {
+  // `half` (PQ-mesh, low battery): half the burst, half the refill rate.
+  FlowResult check(const mesh::Packet* p, uint32_t now, bool trusted = false, bool half = false) {
     FlowResult r = { false, true, 0, false, trusted };
     uint8_t key[FLOW_KEY_LEN];
     if (!classify(p, &r.cls, key)) return r;
     uint32_t b = _burst[r.cls];
     if (b == 0) return r;   // class off
+    if (half) b = (b + 1) / 2;
     if (trusted) b *= _trust;
     r.tracked = true;
 
@@ -286,7 +288,7 @@ public:
     r.machine = isMachine(e);
     // the burst allowance stays at the configured period; a machine only
     // refills at half the rate
-    uint32_t period = (uint32_t)_secs[r.cls] * 1000u;
+    uint32_t period = (uint32_t)_secs[r.cls] * 1000u * (half ? 2u : 1u);
     uint32_t step = r.machine ? period * 2u : period;
 
     int32_t ahead = (int32_t)(e.tat - now);

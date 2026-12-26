@@ -1258,6 +1258,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   next_dc_gate_check = 0;
   dc_gate_level = 0;
   next_bat_gate_check = 0;
+  next_lowbat_check = 0;
   memset(&_r2_stats, 0, sizeof(_r2_stats));
   _r2_reapply = false;
   _r2_alt_max_pkt_ms = 0;
@@ -1340,6 +1341,8 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
 void MyMesh::begin(FILESYSTEM *fs) {
   mesh::Mesh::begin();
   _fs = fs;
+  // PQ-mesh: a node without saved settings also gets the power side of the profile
+  bool fresh_node = !fs->exists("/prefs.json") && !fs->exists("/com_prefs");
   // load persisted prefs
   _cli.loadPrefs(_fs);
   acl.load(_fs, self_id);
@@ -1347,6 +1350,7 @@ void MyMesh::begin(FILESYSTEM *fs) {
   region_map.load(_fs);
   _filter.setRadio(_radio);   // for the saved-airtime estimate on drops
   _filter.load(_fs);
+  if (_filter.takeProfileApplied() && fresh_node) applyPowerProfile(NULL);
 #ifdef WITH_FLEET
   loadFleet();
 #endif
@@ -1400,6 +1404,32 @@ void MyMesh::begin(FILESYSTEM *fs) {
 #if ENV_INCLUDE_GPS == 1
   applyGpsPrefs();
 #endif
+}
+
+// PQ-mesh: the part of the recommended profile that lives in the node settings.
+// The CPU sleeps between packets where the board supports it; a GPS that is on
+// and running continuously goes to one fix a day. Radio sleep (radio.rxps) and
+// everything else stays as it is. `reply` (may be NULL) gets what was set.
+void MyMesh::applyPowerProfile(char* reply) {
+  bool power = false, gps = false;
+#if defined(NRF52_PLATFORM) || (defined(ESP32) && !defined(WITH_BRIDGE))
+  _prefs.powersaving_enabled = 1;
+  power = true;
+#endif
+#if ENV_INCLUDE_GPS == 1
+  CommonGpsPrefs* g = _prefs.getGpsPrefs();
+  if (g->isGpsEnabled() && g->getGpsPeriod() == 0) {
+    g->setGpsPeriod(24UL * 3600UL);
+    g->setFirstFixTimeout(600);
+    if (reply) g->apply(sensors);   // at boot, begin() applies the GPS settings itself
+    gps = true;
+  }
+#endif
+  if (power || gps) savePrefs();
+  if (reply) {
+    if (power) strcat(reply, ", powersaving on");
+    if (gps) strcat(reply, ", gps period 24h");
+  }
 }
 
 void MyMesh::sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size) {
@@ -1803,6 +1833,7 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     handleMeshClockCommand(&command[10], reply);
   } else if (memcmp(command, "filter", 6) == 0) {
     _filter.handleCommand(_fs, command, reply);
+    if (_filter.takeProfileApplied()) applyPowerProfile(reply);   // PQ-mesh: filter profile apply
   } else if (handleBatGateCommand(command, reply)) {
     // battery gate: set/get bat.gate[.cut|.resume|.status]
   } else if (strcmp(command, "get dc.gate.status") == 0) {
@@ -2055,6 +2086,12 @@ void MyMesh::loop() {
   } else if (bat_gate.isSuspended()) {   // feature was turned off while suspended: relay again
     bat_gate.reset(getUptimeSecs());
     MESH_DEBUG_PRINTLN("battery gate: disabled, relaying resumed");
+  }
+
+  // PQ-mesh low-battery filtering: its own reading, only while it is on
+  if (_filter.wantsBattery() && millisHasNowPassed(next_lowbat_check)) {
+    _filter.sampleBattery(board.getBattMilliVolts(), getUptimeSecs());
+    next_lowbat_check = futureMillis(BatteryGate::SAMPLE_INTERVAL_MS);
   }
 
   // update uptime

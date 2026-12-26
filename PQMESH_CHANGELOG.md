@@ -13,6 +13,59 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Each entry
 says what changed for someone running the repeater, which commands are new,
 and whether anything existing behaves differently.
 
+## [pq3.2] - 2026-12-26
+
+Base: DMC `dmc-dev` at 0ecf6d4c, as pq3. Tested with unit tests only so far;
+try it on a repeater you can reach before you put it on one you cannot.
+
+**Upgrading keeps your settings.** Every new policy is off on a repeater that
+already has filter settings. `filter profile apply` takes the whole new
+profile, but it replaces every filter setting, lists included. To keep yours,
+add only what is new:
+
+```text
+filter hops unscoped 04 3
+filter flow dead 6 60
+filter flow dead flood
+filter flow dead txt 10 60 30
+filter discover 4 120
+filter advert time on
+powersaving on
+```
+
+### Added
+- **Unanswered direct messages:** `filter flow dead txt <messages> <minutes>
+  [probe]`. A sender that keeps flooding messages to a contact that never
+  answers is held to one per `probe` minutes, until the contact answers.
+- **Dead targets, floods only:** `filter flow dead flood|all`. The reply to a
+  routed request may take another path, so the profile counts floods only.
+- **Rules by hash byte:** `filter channel add hash 62` blocks a channel whose
+  name nobody knows; `filter channel scope hash 62 <regions>` limits it to
+  regions. New list word `scoped`: any region, so only unscoped floods drop.
+- **Own budget for unknown channels:** `filter flow unknown <burst> <secs>`,
+  for channels this repeater has no key for. Off, also in the profile. Put the
+  `#name` channels used around you on the watch list first.
+- **Low battery:** `filter lowbat <mV> <resume mV>`. Below the voltage:
+  unscoped floods only from direct neighbours, no flood adverts of others, half
+  the flow budgets. Off, also in the profile.
+- **Energy saved:** `filter stats power`, `filter power <mA>`.
+
+### Changed
+- **Recommended profile:** also unscoped adverts at most 3 hops, `flow dead
+  6 60` (floods only), `flow dead txt 10 60 30`, `discover 4 120`, `advert
+  time on`. On a node without any saved settings, and with `filter profile
+  apply`, it also sets `powersaving on` and, when the GPS is on and runs
+  continuously, `gps period 24h` and `gps firstfix 10m`.
+- On ESP32 boards `powersaving on` stops the USB console two minutes after
+  boot. Restart, and type `powersaving off` within two minutes to keep it.
+- `filter channel add hash` now spares other channels this repeater holds the
+  key of (Public, the watch list, scope rules, the allowlist).
+- `filter stats pq` lists only policies that dropped something.
+
+### Going back to pq3.1
+Remove raw hash entries first (`filter channel remove 62`): older versions
+read them as a channel name and would block another hash byte.
+
 ## [pq3.1] - 2026-12-15
 
 Same firmware as pq3, built for more boards. No filter or command changes;
