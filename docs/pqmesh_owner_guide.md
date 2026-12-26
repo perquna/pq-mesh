@@ -16,7 +16,7 @@ Check the version:
 
 ```text
 ver
-> v1.19.0-pq3-dutchmeshcore.nl-…
+> v1.19.0-pq3.2-dutchmeshcore.nl-…
 ```
 
 ## 2. That's it: the recommended profile is on
@@ -31,10 +31,17 @@ recommended profile switches on by itself:
 | Unscoped requests and logins | at most 2 hops | Requests without a region stay local |
 | Scoped requests, logins and their replies | up to 12 hops | Requests with a region reach further |
 | Per-flow limits | on, also for routed traffic | One sender can't flood one target |
+| Unscoped adverts | at most 3 hops | Adverts without a region stay in the area |
 | Login sweeps | at most 10 different nodes per hour per key | Bots that log in to every repeater are slowed down |
+| Unanswered requests | after 6 floods, 1 per hour | Bots polling a node that never replies are held back |
+| Unanswered direct messages | after 10 floods in an hour, 1 per 30 min | Messages to a contact that is gone stop flooding the mesh |
+| Discovery replies | at most 4 per 2 minutes | Discovery scripts get no storm of answers |
 | Advert window | 40 h per node | Bootlooping or chatty nodes can't flood adverts |
+| Advert time check | on | Replayed and future-dated adverts are dropped |
 | Malformed group text, old messages | dropped (older than 60 min) | Broken and replayed messages stop here |
 | Multipart check | on | Wrapped packets follow the same hop limits |
+| Power saving | on | The processor sleeps between packets; nothing is missed, the radio keeps listening |
+| GPS | one fix a day, if the GPS is on | Saves the most on boards with a GPS, such as the SenseCAP Solar |
 
 Everything else is as DMC ships it. Show the profile on the device:
 
@@ -48,6 +55,24 @@ profile is not forced on it. To use it there too:
 ```text
 filter profile apply
 ```
+
+This replaces every filter setting, including your lists of blocked channels
+and watched channels.
+
+Power saving and the GPS setting are only switched on by themselves on a node
+that had **no settings at all**. Coming from another MeshCore firmware, run
+`filter profile apply` once to get them too.
+
+**ESP32 boards (Heltec V3/V4, Xiao S3):** with power saving on, the USB
+console stops two minutes after start-up. Restart the board and you have two
+minutes to type; `powersaving off` keeps the console on. Managing the repeater
+over the radio always works.
+
+**Boards with a GPS:** once it has its first fix, save the position with
+`gps setloc`.
+
+**Small battery or little sun?** Let the repeater hold back on a low battery:
+`filter lowbat 3600 3750` (for one Li-ion cell).
 
 ## 3. Recommended: put yourself on the access list
 
@@ -64,6 +89,7 @@ repeater itself is never filtered, so you can't lock yourself out.
 | Drops per packet type | `filter count` |
 | Per-flow drops and the worst flows | `filter stats flow` |
 | PQ-mesh drops | `filter stats pq` |
+| Energy the filter saved | `filter stats power` |
 
 To see what the filter would drop without dropping anything:
 

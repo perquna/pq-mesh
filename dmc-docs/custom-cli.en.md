@@ -21,7 +21,7 @@ packets are exempt (from the per-flow limiter only partly, see `filter flow acl`
 - `filter rate <type> <limit> <seconds> [soft]` (`soft` = probabilistic soft cutoff, must be
   less than `limit`; `0` = hard cutoff)
 - `filter channel list|add|remove <#name|Public>` (up to 16, GRP_TXT only; `add` checks the key via the MAC)
-- `filter channel add hash <#name|Public>` (hash byte only, also blocks other channels sharing that byte)
+- `filter channel add hash <#name|Public|hash byte>` (hash byte only, e.g. `62`; also blocks other channels sharing that byte, except those this repeater holds the key of)
 - `filter hash <min_bytes>` (1-3, minimum path-hash size)
 - `filter malformed on|off` (UTF-8 / structure validation of public GRP_TXT)
 - `filter advert <hours>` (0-720; each node's advert forwarded at most once per window,
@@ -54,11 +54,16 @@ packets are exempt (from the per-flow limiter only partly, see `filter flow acl`
   - `filter key [list|clear|add <hex> [secs]|remove <hex>]` (full-key rule for adverts and logins; secs 0 = block)
   - `filter flow sweep [<targets> <minutes>|off]` (a login key may reach at most this many different nodes per window)
   - `filter flow dead [<requests> <minutes>|off]` (after this many unanswered requests A→B, one per window passes)
+  - `filter flow dead <flood|all>` (flooded requests only, or routed ones too)
+  - `filter flow dead txt [<messages> <minutes> [probe]|off]` (flooded direct messages nobody answers: one per probe window passes)
+  - `filter flow unknown [<burst> <secs>|off]` (own flow budget for channels without a key here)
+  - `filter lowbat [<mV> <resume mV>|off]` (stricter filtering on a low battery)
+  - `filter power [<mA>|off]` (transmit current for `filter stats power`)
   - `filter discover [<max> <secs>|off]` (limit this repeater's discovery replies)
-  - `filter channel scope [<channel> <regions|*|none>|<channel> off]` (relay a channel only in these regions)
+  - `filter channel scope [[hash] <channel> <regions|*|scoped|none>|[hash] <channel> off]` (relay a channel only in these regions)
   - `filter channel only [<channel,...>|off]` (allowlist: only these channels are relayed)
   - `filter advert time [on|off|<skew minutes>]` (drop replayed and future-dated adverts)
-- `filter stats <topic>` where topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq`
+- `filter stats <topic>` where topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq|power`
   (`air` = estimated airtime saved)
 
 ### Packet types

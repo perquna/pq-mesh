@@ -66,11 +66,16 @@ that setting actually dropped. See [Statistics](#statistics).
 | `filter flow acl <1-16>` | Set the multiplier (see [Access list](#access-list)) |
 | `filter flow sweep` / `filter flow sweep <targets> <minutes>` / `off` | Cross-target login budget (see [Login sweeps](#login-sweeps)) |
 | `filter flow dead` / `filter flow dead <requests> <minutes>` / `off` | Dead-target suppression (see [Dead targets](#dead-targets)) |
+| `filter flow dead flood\|all` | Look at flooded requests only, or at routed ones too (see [Dead targets](#dead-targets)) |
+| `filter flow dead txt` / `filter flow dead txt <messages> <minutes> [probe]` / `off` | The same for flooded direct messages (see [Unanswered direct messages](#unanswered-direct-messages)) |
+| `filter flow unknown` / `filter flow unknown <burst> <secs>` / `off` | Own flow budget for channels without a key here (see [Unknown channels](#unknown-channels)) |
+| `filter lowbat` / `filter lowbat <mV> <resume mV>` / `off` | Stricter filtering on a low battery (see [Low battery](#low-battery)) |
+| `filter power` / `filter power <mA>` / `off`, `filter stats power` | Energy the drops saved (see [Energy saved](#energy-saved)) |
 | `filter hops unscoped` / `filter hops unscoped <type> <max\|off>` | Hop limits for unscoped floods (see [Unscoped hop limits](#unscoped-hop-limits)) |
 | `filter multipart` / `filter multipart on\|off` | Hop limits of the wrapped type for MULTIPART (see [Multipart check](#multipart-check)) |
 | `filter key list` / `filter key add <hex> [secs]` / `filter key remove <hex>` / `filter key clear` | Full-key rules for adverts and logins (see [Full-key rules](#full-key-rules)) |
 | `filter discover` / `filter discover <max> <secs>` / `off` | Limit this repeater's discovery replies (see [Discovery replies](#discovery-replies)) |
-| `filter channel scope` / `filter channel scope <channel> <regions\|*\|none>` / `<channel> off` | Per-channel scope rules (see [Channel scope rules](#channel-scope-rules)) |
+| `filter channel scope` / `filter channel scope [hash] <channel> <regions\|*\|scoped\|none>` / `[hash] <channel> off` | Per-channel scope rules (see [Channel scope rules](#channel-scope-rules)) |
 | `filter channel only` / `filter channel only <channel,...>` / `off` | Channel allowlist (see [Channel allowlist](#channel-allowlist)) |
 | `filter advert time` / `filter advert time on\|off\|<skew minutes>` | Replayed and future-dated adverts (see [Advert time check](#advert-time-check)) |
 | `filter profile` / `filter profile apply` | Show or apply the recommended profile (see [Recommended profile](#recommended-profile)) |
@@ -572,11 +577,11 @@ default**: a repeater behaves as before until you switch a policy on. Like the
 rest of the filter they only act while `filter on`, and in dry-run they count
 without dropping. They are stored in their own file, `/pq_prefs`.
 
-`filter stats pq` shows the drops of every policy in one line:
+`filter stats pq` shows the drops of every policy that dropped something:
 
 ```text
 filter stats pq
-> PQ drops: unscoped 0, multipart 0, key 0, sweep 0, dead 0, discover 0, scope 0, only 0, replay 0, future 0
+> PQ drops: unscoped 41, dead 7, dead txt 212, scope 3
 ```
 
 ## Recommended profile
@@ -587,9 +592,9 @@ A repeater that already has settings keeps them.
 
 ```text
 filter profile
-> Profile: filter on, hops 00/01/07/08 12, 06 0, unscoped 00/07 2, flow on + direct, sweep 10/60, advert 40h, malformed on, age 60, multipart on
+> Profile: hops 00/01/07/08 12,06 0; unscoped 00/07 2,04 3; flow+direct,sweep 10/60,dead 6/60,txt 10/60/30; discover 4/120; advert 40h+time; malformed; age 60
 filter profile apply
-> Filter: recommended profile applied
+> Filter: recommended profile applied, powersaving on
 ```
 
 | Setting | Profile | Stock |
@@ -598,12 +603,26 @@ filter profile apply
 | `filter hops` REQ, RESPONSE, ANON_REQ, PATH | 12 | 8 |
 | `filter hops` GRP_DATA | 0 | 8 |
 | `filter hops unscoped` REQ, ANON_REQ | 2 | same as `filter hops` |
+| `filter hops unscoped` ADVERT | 3 | same as `filter hops` |
 | `filter flow` / `flow direct` | on / on (default classes, `acl` 4) | off / off |
 | `filter flow sweep` | 10 targets per 60 min | off |
+| `filter flow dead` | after 6, 1 per 60 min, floods only | off |
+| `filter flow dead txt` | after 10 in 60 min, 1 per 30 min | off |
+| `filter discover` | 4 per 120 s | off (MeshCore's own limit) |
+| `filter advert time` | on, 60 min | off |
 | `filter advert` | 40 h | off |
 | `filter malformed` | on | off |
 | `filter age` | 60 min | off |
 | `filter multipart` | on | off |
+| `powersaving` | on (nRF52, and ESP32 without a bridge) | off |
+| `gps period` / `gps firstfix` | 24 h / 10 min, only when the GPS is on and runs continuously | continuous |
+
+The last two are node settings, not filter settings. At first boot they are
+only set on a node without any saved settings; a node that was already
+configured gets them with `filter profile apply`. `filter reset` does not undo
+them (`powersaving off`, `gps period 0` do). On ESP32 boards `powersaving on`
+stops the USB console two minutes after boot; restart the board to get it back
+for two minutes. Radio sleep (`radio.rxps`) is not part of the profile.
 
 Everything else stays stock, including the shared per-type rate limits.
 `filter profile apply` replaces every filter setting with the profile (lists
@@ -709,6 +728,92 @@ another route, a working flow can look dead; that is why the threshold should
 be generous (10 or more) and why the probe keeps flowing. Try it in dry-run
 and check the `dead` count first.
 
+`filter flow dead flood` looks at flooded requests only: their replies are
+flooded too, so they normally pass here, while the reply to a routed request
+may take another path. The recommended profile uses it, with a threshold of 6.
+`filter flow dead all` (the default) looks at routed requests as well.
+
+## Unanswered direct messages
+
+```text
+filter flow dead txt 10 60 30
+filter flow dead txt
+> Filter: flow dead txt after 10 unanswered in 60 min, 1 per 30 min, drops 0, dead 0
+```
+
+A sender that never gets an answer never learns a route, so each message (and
+each retry) floods the whole scope. Once a sender flooded `messages` direct
+messages to one contact within `minutes` without anything coming back, further
+floods of that pair are dropped, except one per `probe` minutes (30 when left
+out). Any RESPONSE, PATH or TXT_MSG back from the contact clears the pair at
+once; the acknowledgement of a flooded message is such a PATH.
+
+* Routed messages are never counted or dropped, and access-list contacts are
+  exempt.
+* Apps resend a message that is not acknowledged, so 10 packets are about 3 to
+  5 messages to someone who is offline.
+* Sender and contact are one byte each: another pair with the same two bytes
+  shares the count.
+
+## Unknown channels
+
+```text
+filter flow unknown 6 600
+filter flow unknown
+> Filter: flow unknown 6/600s, drops 31, 2 flows
+GRP 62@1111 x24 300s
+GRP 62@6148 x7 300s
+```
+
+Gives group traffic on channels this repeater has no key for its own, tighter
+flow budget instead of the `group` one: a burst, then one packet per `secs`,
+for each channel hash and first relay. Known channels keep the `group` budget:
+`Public`, the watch list, and channels named in a scope rule or the allowlist.
+**A `#name` channel counts as unknown until it is on one of those lists**, so
+add the public ones people use around you (`filter watch add #name`).
+
+* Works while `filter flow on`. `off`, or a burst of 0, puts these channels
+  back under `group`.
+* A flow that arrives like clockwork refills at half the rate, as for the
+  other classes: with `6 600` a message every 5 minutes drops to about one
+  every 20 minutes.
+
+## Low battery
+
+```text
+filter lowbat 3600 3750
+filter lowbat
+> Filter: lowbat ok, 3912 mV, below 3600/back 3750 mV, for 86400s, low 0x, drops 0
+filter lowbat off
+```
+
+A softer step than the battery gate (`bat.gate`), which stops relaying
+altogether. Below the first voltage, until the battery is back at the second:
+
+* unscoped floods are only relayed when heard from the sender itself;
+* flood adverts of other nodes are not relayed (this node's own still go out);
+* every flow has half its burst and half its rate.
+
+Scoped traffic keeps its hop limits, and routed packets and access-list
+contacts are not affected. The saved settings do not change. The battery is
+read every 10 s and six readings in a row must agree; a board without a
+battery reading never goes low. The two features are independent: use
+`bat.gate` with a lower voltage as the last resort. The voltages above suit one
+Li-ion cell; other chemistries need other values.
+
+## Energy saved
+
+```text
+filter stats power
+> Filter: saved 5230 s of TX, about 174.3 mAh at 120 mA (default)
+filter power 600
+```
+
+The airtime of the dropped packets (`filter stats air`) times the transmit
+current. The current is an assumption: 120 mA suits a plain SX1262 at 22 dBm;
+set the real value of a board with a power amplifier with `filter power <mA>`.
+`clear stats` starts over.
+
 ## Discovery replies
 
 ```text
@@ -738,7 +843,8 @@ filter channel scope #lt off
 ```
 
 Group messages (text and data) on a channel with a rule are relayed only when
-the packet's region is in the list. `*` stands for unscoped floods; `none`
+the packet's region is in the list. `*` stands for unscoped floods; `scoped`
+for any region, so only unscoped floods are dropped; `none`
 relays nothing on that channel. Channels without a rule are not affected.
 
 * A channel is `Public`, a `#name`, or a label from the watch list, so a
@@ -746,6 +852,11 @@ relays nothing on that channel. Channels without a rule are not affected.
   rule too. Its key is never shown.
 * The channel is matched by its hash byte, then by the message MAC under its
   key, as for channel blocking.
+* A channel nobody gave you the key of can only be matched by its hash byte:
+  `filter channel scope hash 62 scoped`. The channel is two hex digits, or a
+  name whose hash byte is used. It also hits other channels with that byte
+  (about one in 256), except the ones this repeater holds the key of (see
+  [Channel Blocking](#channel-blocking)). A rule by key goes first.
 * Up to 8 rules; a list is up to 31 characters.
 * Region names are not secret: anyone can tag a message with an allowed
   region. A rule stops misconfigured apps and lazy spam, not a determined
@@ -1058,6 +1169,20 @@ Example:
 filter channel add hash #test
 > Filter: channel #test added (hash only)
 ```
+
+PQ-mesh: the hash byte itself works too, for a channel whose name or key you
+do not know:
+
+```text
+filter channel add hash 62
+> Filter: channel 62 added (hash only)
+```
+
+PQ-mesh: a hash-only entry spares channels this repeater holds the key of
+(`Public`, the watch list, channels in a scope rule or the allowlist), other
+than the one the entry names. So put your own private channel on the watch list
+(`filter watch add <label> <hex key>`) and it keeps working when it shares the
+byte. `filter stats channel` then ends with `known channels passed: <n>`.
 
 Adding a channel that is already on the list switches it between the two
 modes. Entries saved by older firmware load as key entries.
@@ -1549,7 +1674,10 @@ Optional, against automated polling and sweeps (try each in dry-run and check
 filter hops unscoped 00 1
 filter hops unscoped 07 1
 filter flow sweep 10 60
-filter flow dead 10 60
+filter flow dead 6 60
+filter flow dead flood
+filter flow dead txt 10 60 30
+filter hops unscoped 04 3
 filter advert time on
 ```
 

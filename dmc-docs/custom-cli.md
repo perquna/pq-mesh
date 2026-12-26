@@ -22,7 +22,7 @@ ACL-contactpakketten zijn uitgezonderd (van de per-flow-limiter maar deels, zie 
 - `filter rate <type> <limit> <seconds> [soft]` (`soft` = probabilistische zachte afkap,
   moet kleiner zijn dan `limit`; `0` = harde afkap)
 - `filter channel list|add|remove <#naam|Public>` (max. 16, alleen GRP_TXT; `add` controleert de sleutel via de MAC)
-- `filter channel add hash <#naam|Public>` (alleen op de hash-byte, blokkeert ook andere kanalen met dezelfde byte)
+- `filter channel add hash <#naam|Public|hash-byte>` (alleen op de hash-byte, bv. `62`; blokkeert ook andere kanalen met dezelfde byte, behalve die waarvan deze repeater de sleutel heeft)
 - `filter hash <min_bytes>` (1-3, minimale path-hashgrootte)
 - `filter malformed on|off` (UTF-8-/structuurvalidatie van publieke GRP_TXT)
 - `filter advert <uren>` (0-720; elke node's advert hooguit één keer per venster doorgestuurd,
@@ -57,11 +57,16 @@ ACL-contactpakketten zijn uitgezonderd (van de per-flow-limiter maar deels, zie 
   - `filter key [list|clear|add <hex> [secs]|remove <hex>]` (regel op de volledige sleutel van adverts en logins; secs 0 = blokkeren)
   - `filter flow sweep [<targets> <minuten>|off]` (een loginsleutel bereikt per venster hoogstens zoveel verschillende nodes)
   - `filter flow dead [<requests> <minuten>|off]` (na zoveel onbeantwoorde verzoeken A→B gaat er één per venster door)
+  - `filter flow dead <flood|all>` (alleen geflode verzoeken, of ook gerouteerde)
+  - `filter flow dead txt [<berichten> <minuten> [probe]|off]` (geflode privéberichten die niemand beantwoordt: één per probe-venster gaat door)
+  - `filter flow unknown [<burst> <secs>|off]` (eigen flowbudget voor kanalen zonder sleutel hier)
+  - `filter lowbat [<mV> <hervat-mV>|off]` (strenger filteren bij een lage accu)
+  - `filter power [<mA>|off]` (zendstroom voor `filter stats power`)
   - `filter discover [<max> <secs>|off]` (beperkt de discovery-antwoorden van deze repeater)
-  - `filter channel scope [<kanaal> <regio's|*|none>|<kanaal> off]` (kanaal alleen in deze regio's doorsturen)
+  - `filter channel scope [[hash] <kanaal> <regio's|*|scoped|none>|[hash] <kanaal> off]` (kanaal alleen in deze regio's doorsturen)
   - `filter channel only [<kanaal,...>|off]` (allowlist: alleen deze kanalen worden doorgestuurd)
   - `filter advert time [on|off|<skew minuten>]` (herhaalde en toekomstig gedateerde adverts droppen)
-- `filter stats <topic>` met topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq`
+- `filter stats <topic>` met topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq|power`
   (`air` = geschatte bespaarde zendtijd)
 
 ### Pakkettypes

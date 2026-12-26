@@ -326,7 +326,8 @@ filter
 - `filter stats snr` — floods dropped by the minimum SNR
 - `filter stats flow` — drops by the per-flow limiter per class, and the worst flows
 - `filter stats key` — the full-key rules and their drops
-- `filter stats pq` — drops of every PQ-mesh policy in one line
+- `filter stats pq` — drops of every PQ-mesh policy that dropped something
+- `filter stats power` — transmit energy the drops saved (estimate)
 
 **Example:**
 ```text
@@ -372,13 +373,13 @@ filter stats hops
 **Usage:**
 - `filter channel list`
 - `filter channel add <#name | Public>`
-- `filter channel add hash <#name | Public>`
+- `filter channel add hash <#name | Public | hash byte>`
 - `filter channel remove <#name | Public>`
 
 **Parameters:**
 - `name`: Channel name to block, starting with `#` (the key is derived from the whole name, `#` included), or `Public` for the public channel. Any other name is refused. Group-text packets on a blocked channel are dropped.
 
-**Note:** Up to 16 channels can be blocked. The value in brackets is the channel hash byte. A plain `add` drops a packet only when its MAC also checks out under the channel's key, so other channels sharing the hash byte (about one in 256) are still forwarded. `add hash` drops on the hash byte alone and is listed with `hash`; adding a listed channel again switches its mode. Drops per channel are reported by `filter stats channel`.
+**Note:** Up to 16 channels can be blocked. The value in brackets is the channel hash byte. A plain `add` drops a packet only when its MAC also checks out under the channel's key, so other channels sharing the hash byte (about one in 256) are still forwarded. `add hash` drops on the hash byte alone (a name, or two hex digits such as `62`), except for other channels this repeater holds the key of, and is listed with `hash`; adding a listed channel again switches its mode. Drops per channel are reported by `filter stats channel`.
 
 ---
 
@@ -463,7 +464,7 @@ filter flow acl
 All off by default; they act only while `filter on`, count without dropping in dry-run, and are stored in `/pq_prefs`.
 
 **Usage:**
-- `filter profile` — show the recommended profile; `filter profile apply` — replace every filter setting with it (release builds apply it on a fresh install)
+- `filter profile` — show the recommended profile; `filter profile apply` — replace every filter setting with it, and turn on `powersaving` and a daily GPS fix where the board has them (release builds apply it on a fresh install)
 - `filter hops unscoped` — list the hop limits for unscoped floods
 - `filter hops unscoped <type> <max_hops|off>`
 - `filter multipart` / `filter multipart <on|off>` — MULTIPART must also pass the hop limits of the type it wraps
@@ -471,8 +472,13 @@ All off by default; they act only while `filter on`, count without dropping in d
 - `filter key add <hex> [secs]` / `filter key remove <hex>` — full-key rule for adverts (origin) and logins (sender)
 - `filter flow sweep` / `filter flow sweep <targets> <minutes>` / `filter flow sweep off` — cross-target login budget
 - `filter flow dead` / `filter flow dead <requests> <minutes>` / `filter flow dead off` — dead-target suppression
+- `filter flow dead <flood|all>` — look at flooded requests only, or routed ones too (default)
+- `filter flow dead txt` / `filter flow dead txt <messages> <minutes> [probe]` / `filter flow dead txt off` — flooded direct messages nobody answers
+- `filter flow unknown` / `filter flow unknown <burst> <secs>` / `filter flow unknown off` — own flow budget for channels without a key here
+- `filter lowbat` / `filter lowbat <mV> <resume mV>` / `filter lowbat off` — stricter filtering on a low battery
+- `filter power` / `filter power <mA>` / `filter power off` — transmit current for `filter stats power`
 - `filter discover` / `filter discover <max> <secs>` / `filter discover off` — this repeater's discovery replies
-- `filter channel scope` / `filter channel scope <channel> <regions>` / `filter channel scope <channel> off`
+- `filter channel scope` / `filter channel scope [hash] <channel> <regions>` / `filter channel scope [hash] <channel> off`
 - `filter channel only` / `filter channel only <channel,...>` / `filter channel only off` — channel allowlist
 - `filter advert time` / `filter advert time <on|off>` / `filter advert time <skew minutes>` — replayed and future-dated adverts
 
@@ -482,7 +488,9 @@ All off by default; they act only while `filter on`, count without dropping in d
 - `secs` (key): `0` (default) blocks; `1`–`65535` lets one packet per that many seconds through
 - `targets`: `0`–`16` different nodes per login key and window; `requests`: `0`–`255` unanswered requests; `0` = off; `minutes`: `1`–`1440`
 - `max`: `0`–`60` replies; `secs` (discover): `1`–`3600`
-- `channel`: `Public`, `#name`, or a watch-list label; `regions`: comma list of region names, `*` for unscoped, or `none`
+- `channel`: `Public`, `#name`, or a watch-list label; `regions`: comma list of region names, `*` for unscoped, `scoped` for any region, or `none`; with `hash` the channel may be two hex digits
+- `messages`: `0`–`255`; `probe`: `1`–`1440` minutes, default 30; `burst`: `0`–`255`; `secs` (unknown): `1`–`3600`
+- `mV`: `2000` or more, `resume mV` above it, at most `30000`; `mA`: `1`–`2000`, default 120
 - `skew minutes`: `1`–`1440`, default 60
 
 **Defaults:** every policy off; sweep window 60 min, dead window 60 min, discover window 60 s, advert skew 60 min.
@@ -498,7 +506,7 @@ filter flow dead
 filter channel scope #lt lt,vno
 > Filter: OK
 filter stats pq
-> PQ drops: unscoped 4, multipart 0, key 12, sweep 0, dead 2, discover 0, scope 0, only 0, replay 0, future 0
+> PQ drops: unscoped 4, key 12, dead 2
 ```
 
 **Note:** Full-key rules, the login budget and dead targets are checked first, for flood and direct packets alike; a key rule beats the access list, while the login budget and dead targets spare saved access-list contacts. Unscoped hop limits, the multipart check, channel scope rules, the allowlist and the advert time check apply to floods only. Dead targets count replies (RESPONSE, PATH, TXT_MSG) only when they pass through this repeater. See `packet_filter_reference.md`, section PQ-mesh Policies.

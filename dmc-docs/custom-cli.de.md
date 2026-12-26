@@ -22,7 +22,7 @@ ACL-Kontaktpakete sind ausgenommen (vom Per-Flow-Limiter nur teilweise, siehe `f
 - `filter rate <type> <limit> <seconds> [soft]` (`soft` = probabilistische weiche Kappung,
   muss kleiner als `limit` sein; `0` = harte Kappung)
 - `filter channel list|add|remove <#name|Public>` (bis zu 16, nur GRP_TXT; `add` prüft den Schlüssel über den MAC)
-- `filter channel add hash <#name|Public>` (nur Hash-Byte, blockt auch andere Kanäle mit demselben Byte)
+- `filter channel add hash <#name|Public|Hash-Byte>` (nur Hash-Byte, z. B. `62`; blockt auch andere Kanäle mit demselben Byte, außer denen, deren Schlüssel dieser Repeater hat)
 - `filter hash <min_bytes>` (1-3, minimale Path-Hash-Größe)
 - `filter malformed on|off` (UTF-8-/Strukturvalidierung von öffentlichem GRP_TXT)
 - `filter advert <stunden>` (0-720; das Advert jedes Knotens höchstens einmal pro Fenster
@@ -57,11 +57,16 @@ ACL-Kontaktpakete sind ausgenommen (vom Per-Flow-Limiter nur teilweise, siehe `f
   - `filter key [list|clear|add <hex> [secs]|remove <hex>]` (Regel auf den vollen Schlüssel von Adverts und Logins; secs 0 = sperren)
   - `filter flow sweep [<Ziele> <Minuten>|off]` (ein Login-Schlüssel erreicht pro Fenster höchstens so viele verschiedene Nodes)
   - `filter flow dead [<Anfragen> <Minuten>|off]` (nach so vielen unbeantworteten Anfragen A→B geht eine pro Fenster durch)
+  - `filter flow dead <flood|all>` (nur geflutete Anfragen, oder auch geroutete)
+  - `filter flow dead txt [<Nachrichten> <Minuten> [Probe]|off]` (geflutete Direktnachrichten ohne Antwort: eine pro Probe-Fenster geht durch)
+  - `filter flow unknown [<burst> <secs>|off]` (eigenes Flow-Budget für Kanäle ohne Schlüssel hier)
+  - `filter lowbat [<mV> <Wiederaufnahme-mV>|off]` (strengeres Filtern bei schwachem Akku)
+  - `filter power [<mA>|off]` (Sendestrom für `filter stats power`)
   - `filter discover [<max> <secs>|off]` (begrenzt die Discovery-Antworten dieses Repeaters)
-  - `filter channel scope [<Kanal> <Regionen|*|none>|<Kanal> off]` (Kanal nur in diesen Regionen weiterleiten)
+  - `filter channel scope [[hash] <Kanal> <Regionen|*|scoped|none>|[hash] <Kanal> off]` (Kanal nur in diesen Regionen weiterleiten)
   - `filter channel only [<Kanal,...>|off]` (Allowlist: nur diese Kanäle werden weitergeleitet)
   - `filter advert time [on|off|<Skew Minuten>]` (wiederholte und in die Zukunft datierte Adverts verwerfen)
-- `filter stats <topic>` mit topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq`
+- `filter stats <topic>` mit topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq|power`
   (`air` = geschätzte eingesparte Sendezeit)
 
 ### Pakettypen
