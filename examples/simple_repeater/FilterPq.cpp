@@ -10,15 +10,15 @@
 static const char PQ_KEY_HELP[] =
     "> filter key [ list | clear | add <hex 8-64> [secs 0-65535] | remove <hex> ]";
 static const char PQ_CHANNEL_SCOPE_HELP[] =
-    "> filter channel scope [ <channel> <region,...|*|none> | <channel> off ]";
+    "> filter channel scope [ [hash] <channel> <region,...|*|scoped|none> | [hash] <channel> off ]";
 static const char PQ_CHANNEL_ONLY_HELP[] =
     "> filter channel only [ <channel,...> | off ]";
 static const char PQ_CHANNEL_UNKNOWN[] =
     "> Filter: error channel is Public, #name or a watch label";
 
 static const char PQ_PROFILE_TEXT[] =
-    "> Profile: filter on, hops 00/01/07/08 12, 06 0, unscoped 00/07 2, flow on + direct, sweep 10/60, "
-    "advert 40h, malformed on, age 60, multipart on";
+    "> Profile: hops 00/01/07/08 12,06 0; unscoped 00/07 2,04 3; flow+direct,sweep 10/60,dead 6/60,"
+    "txt 10/60/30; discover 4/120; advert 40h+time; malformed; age 60";
 
 static_assert(sizeof(PQ_PROFILE_TEXT) <= FILTER_REPLY_SIZE, "profile text no longer fits the reply buffer");
 static_assert(sizeof(PQ_KEY_HELP) <= FILTER_REPLY_SIZE, "key help no longer fits the reply buffer");
@@ -41,6 +41,7 @@ bool Filter::pqTrusted(const mesh::Packet* packet) {
 // beat the access list), the cross-target login budget and dead targets.
 bool Filter::pqEarly(const mesh::Packet* packet) {
   _dead.observe(packet);   // a reply clears its flow, whatever happens to it next
+  _dead_txt.observe(packet);
 
   int k = Pq::matchKeyRule(_pq.keys, packet);
   if (k >= 0 && !Pq::keyAllows(_pq.keys[k], &_key_last[k], millis())) {
@@ -49,6 +50,17 @@ bool Filter::pqEarly(const mesh::Packet* packet) {
   }
 
   uint8_t type = packet->getPayloadType();
+
+  // A flooded direct message that reaches its contact is answered by a flooded
+  // PATH, which this repeater hears too. Routed messages are left alone: their
+  // acknowledgement carries no identity, and they cost one path, not the mesh.
+  if (type == PAYLOAD_TYPE_TXT_MSG) {
+    if (_pq.txt_after == 0 || !packet->isRouteFlood() || pqTrusted(packet)) return false;
+    if (!_dead_txt.over(packet, _pq.txt_after, _pq.txt_probe, millis(), _pq.txt_mins)) return false;
+    Pq::bump(_pqc.dead_txt);
+    return true;
+  }
+
   if (type != PAYLOAD_TYPE_REQ && type != PAYLOAD_TYPE_ANON_REQ) return false;
   if (_pq.sweep_targets == 0 && _pq.dead_after == 0) return false;
   if (pqTrusted(packet)) return false;   // the operators' own sessions
@@ -58,6 +70,7 @@ bool Filter::pqEarly(const mesh::Packet* packet) {
     Pq::bump(_pqc.sweep);
     return true;
   }
+  if (_pq.dead_flood_only && !packet->isRouteFlood()) return false;
   if (_dead.over(packet, _pq.dead_after, _pq.dead_mins, now)) {
     Pq::bump(_pqc.dead);
     return true;
@@ -71,9 +84,47 @@ static bool pqChannelIs(const mesh::Packet* packet, const mesh::GroupChannel& ch
   return ok && packet->payload[0] == ch.hash[0] && Filter::channelKeyMatch(packet, ch.secret);
 }
 
-// Flood checks after the DMC hop limit: unscoped hop limits, the wrapped type
+// Whether a group packet is on a channel this repeater holds the key of: Public,
+// the watch list, or a channel named by a scope rule or the allowlist.
+bool Filter::knownChannel(const mesh::Packet* packet) {
+  if (packet->payload_len <= PATH_HASH_SIZE + CIPHER_MAC_SIZE) return false;
+  if (_pq_stale) {
+    resolvePqChannels();
+    _pq_stale = false;
+  }
+  uint8_t hash = packet->payload[0];
+  if (hash == PUBLIC_CHANNEL_HASH && channelKeyMatch(packet, PUBLIC_CHANNEL_SECRET)) return true;
+  for (int i = 0; i < FILTER_WATCH_COUNT; i++) {
+    const FilterChannel& ch = _prefs.watch_channels[i];
+    if (ch.name[0] != '\0' && pqChannelIs(packet, ch.channel, 1)) return true;
+  }
+  for (int i = 0; i < PQ_CHANNEL_RULES; i++) {
+    if (!_pq.channel_rule_hash[i] && pqChannelIs(packet, _pq_rule_ch[i], _pq_rule_ok[i])) return true;
+  }
+  for (int i = 0; i < PQ_CHANNEL_ONLY; i++) {
+    if (pqChannelIs(packet, _pq_only_ch[i], _pq_only_ok[i])) return true;
+  }
+  return false;
+}
+
+// A hash-only entry whose byte matches this packet: true when it applies. It
+// spares a known channel that merely shares the byte, unless that channel is
+// the one the entry names.
+bool Filter::hashOnlyHit(const mesh::Packet* packet, const char* name, const uint8_t* secret) {
+  if (!Pq::parseHashByte(name, nullptr) && channelKeyMatch(packet, secret)) return true;
+  if (!knownChannel(packet)) return true;
+  Pq::bump(_pqc.hash_pass);
+  return false;
+}
+
+// Flood checks after the DMC hop limit: low battery, unscoped hop limits, the wrapped type
 // of MULTIPART, channel scope rules and the allowlist, and the advert clock.
 bool Filter::pqFlood(const mesh::Packet* packet, uint8_t type) {
+  if (isLow() && (type == PAYLOAD_TYPE_ADVERT || (Pq::pqUnscopedFlood(packet) && packet->getPathHashCount() >= 1))) {
+    Pq::bump(_pqc.lowbat);
+    return true;
+  }
+
   if (Pq::overUnscopedHops(_pq, packet, type)) {
     Pq::bump(_pqc.unscoped[type]);
     return true;
@@ -104,14 +155,20 @@ bool Filter::pqFlood(const mesh::Packet* packet, uint8_t type) {
     }
     const char* region = _region;
     if (region == nullptr) region = Pq::pqUnscopedFlood(packet) ? "*" : nullptr;
-    for (int i = 0; i < PQ_CHANNEL_RULES; i++) {
-      if (_pq.channel_rules[i].name[0] == '\0') continue;
-      if (!pqChannelIs(packet, _pq_rule_ch[i], _pq_rule_ok[i])) continue;
-      if (!Pq::scopeAllowed(_pq.channel_rules[i].scopes, region)) {
-        Pq::bump(_pqc.channel_scope);
-        return true;
-      }
-      break;
+    // the rule that names this channel by key, else one by its hash byte
+    int rule = -1;
+    for (int i = 0; i < PQ_CHANNEL_RULES && rule < 0; i++) {
+      if (_pq.channel_rules[i].name[0] == '\0' || _pq.channel_rule_hash[i]) continue;
+      if (pqChannelIs(packet, _pq_rule_ch[i], _pq_rule_ok[i])) rule = i;
+    }
+    for (int i = 0; i < PQ_CHANNEL_RULES && rule < 0; i++) {
+      if (_pq.channel_rules[i].name[0] == '\0' || !_pq.channel_rule_hash[i] || !_pq_rule_ok[i]) continue;
+      if (packet->payload[0] != _pq_rule_ch[i].hash[0]) continue;
+      if (hashOnlyHit(packet, _pq.channel_rules[i].name, _pq_rule_ch[i].secret)) rule = i;
+    }
+    if (rule >= 0 && !Pq::scopeAllowed(_pq.channel_rules[rule].scopes, region)) {
+      Pq::bump(_pqc.channel_scope);
+      return true;
     }
   }
 
@@ -132,6 +189,12 @@ bool Filter::pqFlood(const mesh::Packet* packet, uint8_t type) {
 // An advert that passed every check: its timestamp becomes the one to beat.
 void Filter::pqRelayed(const mesh::Packet* packet, uint8_t type) {
   if (type == PAYLOAD_TYPE_ADVERT && _pq.advert_time) _aclock.record(packet, millis());
+}
+
+// One battery reading. Hysteresis and debounce are the battery gate's.
+void Filter::sampleBattery(uint16_t mv, uint32_t uptime_secs) {
+  _uptime = uptime_secs;
+  if (_pq.lowbat_mv != 0) _low.sample(mv, _pq.lowbat_mv, _pq.lowbat_resume, uptime_secs);
 }
 
 bool Filter::allowDiscoverReply() {
@@ -160,7 +223,15 @@ bool Filter::resolveChannelKey(const char* name, mesh::GroupChannel* gc) const {
 
 void Filter::resolvePqChannels() {
   for (int i = 0; i < PQ_CHANNEL_RULES; i++) {
-    _pq_rule_ok[i] = _pq.channel_rules[i].name[0] != '\0' && resolveChannelKey(_pq.channel_rules[i].name, &_pq_rule_ch[i]);
+    const char* name = _pq.channel_rules[i].name;
+    uint8_t raw;
+    if (_pq.channel_rule_hash[i] && Pq::parseHashByte(name, &raw)) {
+      memset(&_pq_rule_ch[i], 0, sizeof(_pq_rule_ch[i]));
+      _pq_rule_ch[i].hash[0] = raw;
+      _pq_rule_ok[i] = 1;
+      continue;
+    }
+    _pq_rule_ok[i] = name[0] != '\0' && resolveChannelKey(name, &_pq_rule_ch[i]);
   }
   for (int i = 0; i < PQ_CHANNEL_ONLY; i++) {
     _pq_only_ok[i] = _pq.channel_only[i][0] != '\0' && resolveChannelKey(_pq.channel_only[i], &_pq_only_ch[i]);
@@ -172,7 +243,10 @@ void Filter::resolvePqChannels() {
 // Safe enough to flash and forget, effective against the floods seen in the
 // field: GRP_DATA stays local, unscoped requests and logins stay within two
 // hops while scoped ones (and their replies) reach 12, flows are limited one
-// by one, login sweeps are capped, advert loops are slowed down. The shared
+// by one, login sweeps are capped, advert loops are slowed down, and flooded
+// requests and messages nobody answers are held to a probe now and then. Only
+// flooded requests: the reply to a routed one may take another path, so a
+// repeater cannot tell that it was never answered. The shared
 // per-type rate limits stay at their defaults. Everything else stays stock.
 void Filter::applyProfile() {
   resetPrefs();
@@ -197,6 +271,18 @@ void Filter::applyProfile() {
   _pq.multipart = true;
   _pq.sweep_targets = 10;
   _pq.sweep_mins = 60;
+
+  _pq.hops_unscoped[PAYLOAD_TYPE_ADVERT] = 3;
+  _pq.dead_after = 6;
+  _pq.dead_mins = 60;
+  _pq.dead_flood_only = true;
+  _pq.txt_after = 10;
+  _pq.txt_mins = 60;
+  _pq.txt_probe = 30;
+  _pq.discover_max = 4;
+  _pq.discover_secs = 120;
+  _pq.advert_time = true;
+  _profile_applied = true;
 }
 
 // ---- prefs ------------------------------------------------------------------------
@@ -206,6 +292,11 @@ void Filter::resetPq() {
   _pqc = PqCounters();
   _sweep.clear();
   _dead.clear();
+  _dead_txt.clear();
+  _unknown.clear();
+  initUnknown();
+  _low.reset(_uptime);
+  _low.clearStats();
   _aclock.clear();
   memset(_key_last, 0, sizeof(_key_last));
   resolvePqChannels();
@@ -231,6 +322,8 @@ void Filter::loadPq(FILESYSTEM* fs) {
     }
   }
   Pq::sanitize(_pq);
+  initUnknown();
+  _low.reset(_uptime);
   resolvePqChannels();
 }
 
@@ -289,7 +382,8 @@ void Filter::formatScopes(char* reply) const {
   bool any = false;
   for (int i = 0; i < PQ_CHANNEL_RULES; i++) {
     if (_pq.channel_rules[i].name[0] == '\0') continue;
-    b.add("\n%s: %s%s", _pq.channel_rules[i].name, _pq.channel_rules[i].scopes, _pq_rule_ok[i] ? "" : " (unknown)");
+    b.add("\n%s%s: %s%s", _pq.channel_rules[i].name, _pq.channel_rule_hash[i] ? " (hash)" : "",
+          _pq.channel_rules[i].scopes, _pq_rule_ok[i] ? "" : " (unknown)");
     any = true;
   }
   if (!any) b.add("\nnone");
@@ -304,6 +398,147 @@ void Filter::formatOnly(char* reply) const {
     b.add("%s%s%s", i == 0 ? ": " : ",", _pq.channel_only[i], _pq_only_ok[i] ? "" : " (unknown)");
   }
   b.markTruncated("..");
+}
+
+// Drops per policy; the ones at zero are left out so the reply fits.
+void Filter::formatPqStats(char* reply) const {
+  uint32_t unscoped = 0, keys = 0;
+  for (int i = 0; i < PAYLOAD_TYPE_COUNT; i++) unscoped += _pqc.unscoped[i];
+  for (int i = 0; i < PQ_KEY_COUNT; i++) keys += _pqc.key[i];
+  const struct { const char* name; uint32_t n; } list[] = {
+    { "unscoped", unscoped }, { "multipart", _pqc.multipart }, { "key", keys }, { "sweep", _pqc.sweep },
+    { "dead", _pqc.dead }, { "dead txt", _pqc.dead_txt }, { "unknown", _pqc.unknown }, { "lowbat", _pqc.lowbat },
+    { "discover", _pqc.discover }, { "scope", _pqc.channel_scope }, { "only", _pqc.channel_only },
+    { "replay", _pqc.advert_replay }, { "future", _pqc.advert_future },
+  };
+  FilterStat::Buf out(reply, FILTER_REPLY_SIZE);
+  out.add("> PQ drops:");
+  bool any = false;
+  for (const auto& e : list) {
+    if (e.n == 0) continue;
+    out.add("%s %s %lu", any ? "," : "", e.name, (unsigned long)e.n);
+    any = true;
+  }
+  if (!any) out.add(" none");
+  out.markTruncated("..");
+}
+
+void Filter::formatPower(char* reply) const {
+  uint16_t ma = _pq.tx_ma ? _pq.tx_ma : PQ_TX_MA;
+  uint32_t deci = Pq::txDeciMah(_cnt.air_ms, ma);
+  snprintf(reply, FILTER_REPLY_SIZE, "> Filter: %s %lu s of TX, about %lu.%lu mAh at %u mA%s",
+           _prefs.dryrun ? "would save" : "saved", (unsigned long)(_cnt.air_ms / 1000UL), (unsigned long)(deci / 10),
+           (unsigned long)(deci % 10), (unsigned)ma, _pq.tx_ma ? "" : " (default)");
+}
+
+void Filter::formatLowbat(char* reply) const {
+  if (_pq.lowbat_mv == 0) {
+    strcpy(reply, "> Filter: lowbat off");
+    return;
+  }
+  char mv[24];
+  if (_low.hasReading()) snprintf(mv, sizeof(mv), "%u mV", (unsigned)_low.lastMilliVolts());
+  else strcpy(mv, "no battery reading");
+  snprintf(reply, FILTER_REPLY_SIZE, "> Filter: lowbat %s, %s, below %u/back %u mV, for %lus, low %lux, drops %lu",
+           _low.isSuspended() ? "LOW" : "ok", mv, (unsigned)_pq.lowbat_mv, (unsigned)_pq.lowbat_resume,
+           (unsigned long)_low.secondsInState(_uptime), (unsigned long)_low.suspendCount(), (unsigned long)_pqc.lowbat);
+}
+
+void Filter::formatUnknown(char* reply) const {
+  FilterStat::Buf b(reply, FILTER_REPLY_SIZE);
+  b.add("> Filter: flow unknown %u/%us%s, drops %lu, %d flows", (unsigned)_pq.unknown_burst, (unsigned)_pq.unknown_secs,
+        _pq.unknown_burst == 0 ? " (off)" : _prefs.flow_enabled ? "" : " (flow off)", (unsigned long)_pqc.unknown,
+        _unknown.count());
+  const FlowEntry* worst[4];
+  int n = _unknown.top(worst, 4);
+  for (int i = 0; i < n; i++) {
+    char key[24];
+    FlowLimiter::formatKey(key, sizeof(key), *worst[i]);
+    b.add("\n%s x%u %lus", key, (unsigned)worst[i]->drops, (unsigned long)(worst[i]->iv / 1000));
+  }
+  b.markTruncated("..");
+}
+
+// filter flow dead txt [<messages> <minutes> [<probe minutes>] | off]
+void Filter::handleDeadTxtCommand(FILESYSTEM* fs, const char** parts, int n, char* reply) {
+  if (n == 4) {
+    snprintf(reply, FILTER_REPLY_SIZE, "> Filter: flow dead txt after %u unanswered in %u min, 1 per %u min%s, drops %lu, dead %d",
+             (unsigned)_pq.txt_after, (unsigned)_pq.txt_mins, (unsigned)_pq.txt_probe, _pq.txt_after ? "" : " (off)",
+             (unsigned long)_pqc.dead_txt, _dead_txt.dead(_pq.txt_after));
+  } else if (n == 5 && strcmp(parts[4], "off") == 0) {
+    _pq.txt_after = 0;
+    savePq(fs);
+    strcpy(reply, "> Filter: OK");
+  } else if (n == 6 || n == 7) {
+    long c = pqNumber(parts[4]);
+    long m = pqNumber(parts[5]);
+    long probe = n == 7 ? pqNumber(parts[6]) : 30;
+    if (c < 0 || c > 255) {
+      strcpy(reply, "> Filter: error <messages> range is 0-255");
+    } else if (m < 1 || m > PQ_MAX_MINUTES || probe < 1 || probe > PQ_MAX_MINUTES) {
+      strcpy(reply, "> Filter: error <minutes> range is 1-1440");
+    } else {
+      _pq.txt_after = (uint8_t)c;
+      _pq.txt_mins = (uint16_t)m;
+      _pq.txt_probe = (uint16_t)probe;
+      _dead_txt.clear();
+      savePq(fs);
+      strcpy(reply, "> Filter: OK");
+    }
+  } else {
+    strcpy(reply, "> Filter: syntax error 'filter flow dead txt [<messages> <minutes> [<probe minutes>] | off]'");
+  }
+}
+
+// filter channel scope [[hash] <channel> <regions|off>]; with `hash` the
+// channel is a hash byte ("62") or any name, matched on its hash byte alone.
+void Filter::handleScopeCommand(FILESYSTEM* fs, const char** parts, int n, char* reply) {
+  if (n == 3) {
+    formatScopes(reply);
+    return;
+  }
+  bool hash = n == 6 && strcmp(parts[3], "hash") == 0;
+  if (n != 5 && !hash) {
+    strcpy(reply, PQ_CHANNEL_SCOPE_HELP);
+    return;
+  }
+  const char* ch = parts[hash ? 4 : 3];
+  const char* list = parts[hash ? 5 : 4];
+  char raw[3];
+  bool is_raw = hash && Pq::parseHashByte(ch, nullptr, raw);
+  if (is_raw) ch = raw;
+
+  int i = Pq::findChannelRule(_pq, ch, hash);
+  mesh::GroupChannel gc;
+  if (strcmp(list, "off") == 0) {
+    if (i < 0) {
+      strcpy(reply, "> Filter: error no such scope rule");
+      return;
+    }
+    memset(&_pq.channel_rules[i], 0, sizeof(_pq.channel_rules[i]));
+    _pq.channel_rule_hash[i] = 0;
+  } else if (!is_raw && (strlen(ch) >= PQ_CHANNEL_NAME || !resolveChannelKey(ch, &gc))) {
+    strcpy(reply, hash ? "> Filter: error channel is 2 hex digits, Public, #name or a watch label" : PQ_CHANNEL_UNKNOWN);
+    return;
+  } else if (!Pq::validScopeList(list)) {
+    strcpy(reply, "> Filter: error <regions> is a comma list of region names, * or scoped, or none");
+    return;
+  } else {
+    for (int j = 0; j < PQ_CHANNEL_RULES && i < 0; j++) {
+      if (_pq.channel_rules[j].name[0] == '\0') i = j;
+    }
+    if (i < 0) {
+      strcpy(reply, "> Filter: error scope rules full");
+      return;
+    }
+    memset(&_pq.channel_rules[i], 0, sizeof(_pq.channel_rules[i]));
+    strcpy(_pq.channel_rules[i].name, ch);
+    strcpy(_pq.channel_rules[i].scopes, list);
+    _pq.channel_rule_hash[i] = hash;
+  }
+  resolvePqChannels();
+  savePq(fs);
+  strcpy(reply, "> Filter: OK");
 }
 
 // Handles the PQ-mesh commands; false leaves the command to the DMC filter.
@@ -420,22 +655,103 @@ bool Filter::handlePqCommand(FILESYSTEM* fs, const char** parts, int n, char* re
     return true;
   }
   if (strcmp(a, "stats") == 0 && n == 3 && strcmp(b, "pq") == 0) {
-    uint32_t unscoped = 0, keys = 0;
-    for (int i = 0; i < PAYLOAD_TYPE_COUNT; i++) unscoped += _pqc.unscoped[i];
-    for (int i = 0; i < PQ_KEY_COUNT; i++) keys += _pqc.key[i];
-    FilterStat::Buf out(reply, FILTER_REPLY_SIZE);
-    out.add("> PQ drops: unscoped %lu", (unsigned long)unscoped);
-    out.add(", multipart %lu", (unsigned long)_pqc.multipart);
-    out.add(", key %lu", (unsigned long)keys);
-    out.add(", sweep %lu", (unsigned long)_pqc.sweep);
-    out.add(", dead %lu", (unsigned long)_pqc.dead);
-    out.add(", discover %lu", (unsigned long)_pqc.discover);
-    out.add(", scope %lu", (unsigned long)_pqc.channel_scope);
-    out.add(", only %lu", (unsigned long)_pqc.channel_only);
-    out.add(", replay %lu", (unsigned long)_pqc.advert_replay);
-    out.add(", future %lu", (unsigned long)_pqc.advert_future);
-    out.markTruncated("..");
+    formatPqStats(reply);
     return true;
+  }
+
+  // filter stats power, filter power <mA|off>
+  if (strcmp(a, "stats") == 0 && n == 3 && strcmp(b, "power") == 0) {
+    formatPower(reply);
+    return true;
+  }
+  if (strcmp(a, "power") == 0) {
+    if (n == 2) {
+      formatPower(reply);
+    } else {
+      long ma = strcmp(b, "off") == 0 ? 0 : pqNumber(b);
+      if (n != 3 || ma < 0 || ma > PQ_TX_MA_MAX) {
+        strcpy(reply, "> Filter: error <mA> range is 1-2000, or off for the default");
+      } else {
+        _pq.tx_ma = (uint16_t)ma;
+        savePq(fs);
+        strcpy(reply, "> Filter: OK");
+      }
+    }
+    return true;
+  }
+
+  // filter lowbat [<mV> <resume mV> | off]
+  if (strcmp(a, "lowbat") == 0) {
+    if (n == 2) {
+      formatLowbat(reply);
+    } else if (n == 3 && strcmp(b, "off") == 0) {
+      _pq.lowbat_mv = 0;
+      _pq.lowbat_resume = 0;
+      _low.reset(_uptime);
+      savePq(fs);
+      strcpy(reply, "> Filter: OK");
+    } else if (n == 4) {
+      long low = pqNumber(parts[2]);
+      long resume = pqNumber(parts[3]);
+      if (low < 0 || low > 65535 || resume < 0 || resume > 65535 ||
+          !BatteryGate::validThresholds((uint16_t)low, (uint16_t)resume)) {
+        strcpy(reply, "> Filter: error <mV> is 2000 or more, <resume mV> above it, at most 30000");
+      } else {
+        _pq.lowbat_mv = (uint16_t)low;
+        _pq.lowbat_resume = (uint16_t)resume;
+        _low.reset(_uptime);
+        savePq(fs);
+        strcpy(reply, "> Filter: OK");
+      }
+    } else {
+      strcpy(reply, "> Filter: syntax error 'filter lowbat [<mV> <resume mV> | off]'");
+    }
+    return true;
+  }
+
+  // filter flow unknown [<burst> <secs> | off]
+  if (strcmp(a, "flow") == 0 && strcmp(b, "unknown") == 0) {
+    if (n == 3) {
+      formatUnknown(reply);
+    } else if (n == 4 && strcmp(parts[3], "off") == 0) {
+      _pq.unknown_burst = 0;
+      initUnknown();
+      savePq(fs);
+      strcpy(reply, "> Filter: OK");
+    } else if (n == 5) {
+      long burst = pqNumber(parts[3]);
+      long secs = pqNumber(parts[4]);
+      if (burst < 0 || burst > FLOW_MAX_BURST) {
+        strcpy(reply, "> Filter: error <burst> range is 0-255");
+      } else if (secs < 1 || secs > FLOW_MAX_SECS) {
+        strcpy(reply, "> Filter: error <secs> range is 1-3600");
+      } else {
+        _pq.unknown_burst = (uint8_t)burst;
+        _pq.unknown_secs = (uint16_t)secs;
+        _unknown.clear();
+        initUnknown();
+        savePq(fs);
+        strcpy(reply, "> Filter: OK");
+      }
+    } else {
+      strcpy(reply, "> Filter: syntax error 'filter flow unknown [<burst> <secs> | off]'");
+    }
+    return true;
+  }
+
+  // filter flow dead txt ... | flood | all
+  if (strcmp(a, "flow") == 0 && strcmp(b, "dead") == 0 && n >= 4) {
+    if (strcmp(parts[3], "txt") == 0) {
+      handleDeadTxtCommand(fs, parts, n, reply);
+      return true;
+    }
+    if (n == 4 && (strcmp(parts[3], "flood") == 0 || strcmp(parts[3], "all") == 0)) {
+      _pq.dead_flood_only = strcmp(parts[3], "flood") == 0;
+      _dead.clear();
+      savePq(fs);
+      strcpy(reply, "> Filter: OK");
+      return true;
+    }
   }
 
   // filter flow sweep | dead
@@ -448,8 +764,9 @@ bool Filter::handlePqCommand(FILESYSTEM* fs, const char** parts, int n, char* re
         snprintf(reply, FILTER_REPLY_SIZE, "> Filter: flow sweep %u targets per %u min%s, drops %lu, keys %d",
                  (unsigned)count, (unsigned)mins, count ? "" : " (off)", (unsigned long)_pqc.sweep, _sweep.count());
       } else {
-        snprintf(reply, FILTER_REPLY_SIZE, "> Filter: flow dead after %u unanswered, 1 per %u min%s, drops %lu, dead %d",
-                 (unsigned)count, (unsigned)mins, count ? "" : " (off)", (unsigned long)_pqc.dead, _dead.dead(count));
+        snprintf(reply, FILTER_REPLY_SIZE, "> Filter: flow dead after %u unanswered, 1 per %u min%s%s, drops %lu, dead %d",
+                 (unsigned)count, (unsigned)mins, count ? "" : " (off)", _pq.dead_flood_only ? ", floods only" : "",
+                 (unsigned long)_pqc.dead, _dead.dead(count));
       }
     } else if (n == 4 && strcmp(parts[3], "off") == 0) {
       count = 0;
@@ -507,46 +824,7 @@ bool Filter::handlePqCommand(FILESYSTEM* fs, const char** parts, int n, char* re
 
   // filter channel scope ...
   if (strcmp(a, "channel") == 0 && strcmp(b, "scope") == 0) {
-    if (n == 3) {
-      formatScopes(reply);
-    } else if (n == 5) {
-      const char* ch = parts[3];
-      const char* list = parts[4];
-      mesh::GroupChannel gc;
-      int i = Pq::findChannelRule(_pq.channel_rules, ch);
-      if (strcmp(list, "off") == 0) {
-        if (i < 0) {
-          strcpy(reply, "> Filter: error no such scope rule");
-        } else {
-          memset(&_pq.channel_rules[i], 0, sizeof(_pq.channel_rules[i]));
-          resolvePqChannels();
-          savePq(fs);
-          strcpy(reply, "> Filter: OK");
-        }
-      } else if (strlen(ch) >= PQ_CHANNEL_NAME || !resolveChannelKey(ch, &gc)) {
-        strcpy(reply, PQ_CHANNEL_UNKNOWN);
-      } else if (!Pq::validScopeList(list)) {
-        strcpy(reply, "> Filter: error <regions> is a comma list of region names or *, or none");
-      } else {
-        if (i < 0) {
-          for (int j = 0; j < PQ_CHANNEL_RULES; j++) {
-            if (_pq.channel_rules[j].name[0] == '\0') { i = j; break; }
-          }
-        }
-        if (i < 0) {
-          strcpy(reply, "> Filter: error scope rules full");
-        } else {
-          memset(&_pq.channel_rules[i], 0, sizeof(_pq.channel_rules[i]));
-          strcpy(_pq.channel_rules[i].name, ch);
-          strcpy(_pq.channel_rules[i].scopes, list);
-          resolvePqChannels();
-          savePq(fs);
-          strcpy(reply, "> Filter: OK");
-        }
-      }
-    } else {
-      strcpy(reply, PQ_CHANNEL_SCOPE_HELP);
-    }
+    handleScopeCommand(fs, parts, n, reply);
     return true;
   }
 

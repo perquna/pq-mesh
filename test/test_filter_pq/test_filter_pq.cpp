@@ -153,7 +153,7 @@ TEST_F(PqFilterTest, DefaultsChangeNothing) {
   EXPECT_EQ(5, forward(advert(0x20, NOW_2026), 5, 1000));
   EXPECT_EQ(5, forward(groupText("#lt"), 5, 1000));
   EXPECT_TRUE(filter->allowDiscoverReply());
-  EXPECT_EQ("> PQ drops: unscoped 0, multipart 0, key 0, sweep 0, dead 0, discover 0, scope 0, only 0, replay 0, future 0",
+  EXPECT_EQ("> PQ drops: none",
             run("filter stats pq"));
 }
 
@@ -380,13 +380,13 @@ TEST_F(PqFilterTest, ScopeRuleOnAPrivateChannelByItsWatchLabel) {
 
 TEST_F(PqFilterTest, ScopeCommands) {
   EXPECT_EQ("> Filter: error channel is Public, #name or a watch label", run("filter channel scope club lt"));
-  EXPECT_EQ("> Filter: error <regions> is a comma list of region names or *, or none",
+  EXPECT_EQ("> Filter: error <regions> is a comma list of region names, * or scoped, or none",
             run("filter channel scope #lt lt,"));
   EXPECT_EQ("> Filter: error no such scope rule", run("filter channel scope #lt off"));
   run("filter channel scope #lt lt");
   EXPECT_EQ("> Filter: OK", run("filter channel scope #lt off"));
   EXPECT_TRUE(contains(run("filter channel scope"), "none"));
-  EXPECT_EQ("> filter channel scope [ <channel> <region,...|*|none> | <channel> off ]", run("filter channel scope #lt"));
+  EXPECT_EQ("> filter channel scope [ [hash] <channel> <region,...|*|scoped|none> | [hash] <channel> off ]", run("filter channel scope #lt"));
 }
 
 TEST_F(PqFilterTest, ChannelAllowlistDropsEveryOtherChannel) {
@@ -491,7 +491,7 @@ TEST_F(PqFilterTest, StatsClearClearsPqCounters) {
   run("filter key add 0b0c0d0e");
   pass(login(0x50, 0x0B));
   filter->resetStats();
-  EXPECT_TRUE(contains(run("filter stats pq"), "key 0"));
+  EXPECT_TRUE(contains(run("filter stats pq"), "none"));
 }
 
 TEST_F(PqFilterTest, DryRunCountsButForwards) {
@@ -553,13 +553,17 @@ void expectProfile(Filter& f, FsMock& fs) {
             cmd(f, fs, "filter flow"));
   EXPECT_EQ("> Filter: flow acl x4, trusted drops 0", cmd(f, fs, "filter flow acl"));
   EXPECT_TRUE(contains(cmd(f, fs, "filter flow sweep"), "10 targets per 60 min"));
-  EXPECT_TRUE(contains(cmd(f, fs, "filter flow dead"), "(off)"));
+  EXPECT_TRUE(contains(cmd(f, fs, "filter flow dead"), "after 6 unanswered, 1 per 60 min, floods only"));
+  EXPECT_TRUE(contains(cmd(f, fs, "filter flow dead txt"), "after 10 unanswered in 60 min, 1 per 30 min,"));
+  EXPECT_TRUE(contains(un, "04: 3")) << un;
+  EXPECT_TRUE(contains(cmd(f, fs, "filter flow unknown"), "(off)")) << "available, not in the profile";
+  EXPECT_EQ("> Filter: lowbat off", cmd(f, fs, "filter lowbat"));
   EXPECT_TRUE(contains(cmd(f, fs, "filter advert"), "window 40h"));
-  EXPECT_TRUE(contains(cmd(f, fs, "filter advert time"), "check off"));
+  EXPECT_TRUE(contains(cmd(f, fs, "filter advert time"), "check on"));
   EXPECT_EQ("> Filter: malformed text scan on", cmd(f, fs, "filter malformed"));
   EXPECT_TRUE(contains(cmd(f, fs, "filter age"), "60"));
   EXPECT_EQ("> Filter: multipart check on, drops 0", cmd(f, fs, "filter multipart"));
-  EXPECT_TRUE(contains(cmd(f, fs, "filter discover"), "(off)"));
+  EXPECT_TRUE(contains(cmd(f, fs, "filter discover"), "4 per 120s"));
   EXPECT_EQ("> Keys 0/16", cmd(f, fs, "filter key list"));
   EXPECT_TRUE(contains(cmd(f, fs, "filter channel only"), "off"));
   EXPECT_EQ("> Filter: minimal 1 bytes path hash size", cmd(f, fs, "filter hash"));
@@ -626,8 +630,8 @@ TEST(PqProfile, OnlyPqSettingsAlsoCountAsConfigured) {
 }
 
 TEST_F(PqFilterTest, ProfileCommands) {
-  EXPECT_EQ("> Profile: filter on, hops 00/01/07/08 12, 06 0, unscoped 00/07 2, flow on + direct, sweep 10/60, "
-            "advert 40h, malformed on, age 60, multipart on",
+  EXPECT_EQ("> Profile: hops 00/01/07/08 12,06 0; unscoped 00/07 2,04 3; flow+direct,sweep 10/60,dead 6/60,"
+            "txt 10/60/30; discover 4/120; advert 40h+time; malformed; age 60",
             run("filter profile"));
   run("filter key add 0b0c0d0e");
   EXPECT_EQ("> Filter: recommended profile applied", run("filter profile apply"));
@@ -652,6 +656,328 @@ TEST_F(PqFilterTest, ProfileStopsWhatItShould) {
   EXPECT_TRUE(pass(req(0x50, 0x49, ROUTE_TYPE_TRANSPORT_FLOOD, 11))) << "scoped reaches 12";
   EXPECT_FALSE(pass(req(0x50, 0x4A, ROUTE_TYPE_TRANSPORT_FLOOD, 12)));
   EXPECT_TRUE(pass(groupText("Public"))) << "ordinary chat passes";
+}
+
+// ---- pq3.2: dead targets for direct messages ----------------------------------------
+
+namespace {
+
+mesh::Packet text(uint8_t dst, uint8_t src, uint8_t route = ROUTE_TYPE_TRANSPORT_FLOOD, uint8_t hops = 2) {
+  mesh::Packet p = make(route, PAYLOAD_TYPE_TXT_MSG, hops);
+  p.payload[0] = dst;
+  p.payload[1] = src;
+  return p;
+}
+
+// A group text under a key no #name gives, sharing `hash` as its first byte.
+mesh::Packet foreignText(uint8_t hash, uint8_t route = ROUTE_TYPE_FLOOD, uint8_t hops = 2) {
+  mesh::Packet p = make(route, PAYLOAD_TYPE_GRP_TXT, hops);
+  uint8_t secret[PUB_KEY_SIZE] = { 0xDE, 0xAD, 0xBE, 0xEF };
+  uint8_t plain[32] = { 1, 2, 3, 4 };
+  int len = mesh::Utils::encryptThenMAC(secret, &p.payload[1], plain, 32);
+  p.payload[0] = hash;
+  p.payload_len = 1 + len;
+  return p;
+}
+
+uint8_t hashOf(const char* channel) {
+  mesh::GroupChannel gc;
+  Filter::getChannelHash(channel, &gc);
+  return gc.hash[0];
+}
+
+std::string hex2(uint8_t v) {
+  char b[3];
+  snprintf(b, sizeof(b), "%02X", v);
+  return b;
+}
+
+// The mock SHA gives Public another hash byte than the real 0x11 the filter knows.
+mesh::Packet publicText() {
+  mesh::Packet p = groupText("Public");
+  p.payload[0] = PUBLIC_CHANNEL_HASH;
+  return p;
+}
+
+const uint32_t MINUTE = 60000;
+
+}  // namespace
+
+TEST_F(PqFilterTest, DeadTxtHoldsAPairNobodyAnswers) {
+  EXPECT_EQ("> Filter: OK", run("filter flow dead txt 10 60 30"));
+  EXPECT_EQ(11, forward(text(0xEE, 0x40), 14, MINUTE)) << "ten, then the probe";
+  EXPECT_TRUE(pass(text(0xEE, 0x41))) << "another sender to the same contact";
+  EXPECT_TRUE(pass(text(0x2B, 0x40))) << "the same sender to another contact";
+  g_mock_millis += 30 * MINUTE;
+  EXPECT_TRUE(pass(text(0xEE, 0x40))) << "one probe per 30 minutes";
+  EXPECT_FALSE(pass(text(0xEE, 0x40)));
+  EXPECT_TRUE(contains(run("filter flow dead txt"), "drops 4, dead 1"));
+  EXPECT_EQ("> PQ drops: dead txt 4", run("filter stats pq"));
+
+  mesh::Packet path = make(ROUTE_TYPE_TRANSPORT_FLOOD, PAYLOAD_TYPE_PATH, 1);   // the contact is back
+  path.payload[0] = 0x40;
+  path.payload[1] = 0xEE;
+  EXPECT_TRUE(pass(path));
+  EXPECT_TRUE(pass(text(0xEE, 0x40)));
+  EXPECT_TRUE(pass(text(0xEE, 0x40)));
+}
+
+TEST_F(PqFilterTest, DeadTxtNeverTouchesAnsweredChat) {
+  run("filter flow dead txt 3 60 30");
+  run("filter rate 02 0 0");   // the test clock stands still for the shared limit
+  for (int i = 0; i < 40; i++) {
+    EXPECT_TRUE(pass(text(0x11, 0x81)));
+    EXPECT_TRUE(pass(text(0x81, 0x11)));
+    g_mock_millis += 30000;
+  }
+}
+
+TEST_F(PqFilterTest, DeadTxtSparesRoutedSlowAndTrustedMessages) {
+  run("filter flow dead txt 3 60 30");
+  EXPECT_EQ(20, forward(text(0xEE, 0x40, ROUTE_TYPE_DIRECT), 20, 1000)) << "routed messages are not counted";
+  EXPECT_EQ(15, forward(text(0xEE, 0x42), 15, 35 * MINUTE)) << "two an hour never add up to three";
+  addClient(acl, 0x40, PERM_ACL_ADMIN);
+  EXPECT_EQ(20, forward(text(0xEE, 0x40), 20, 1000)) << "access-list contacts are exempt";
+}
+
+TEST_F(PqFilterTest, DeadTxtCommands) {
+  EXPECT_TRUE(contains(run("filter flow dead txt"), "(off)"));
+  EXPECT_EQ("> Filter: OK", run("filter flow dead txt 5 20"));
+  EXPECT_TRUE(contains(run("filter flow dead txt"), "after 5 unanswered in 20 min, 1 per 30 min, drops 0, dead 0"));
+  EXPECT_TRUE(contains(run("filter flow dead"), "(off)")) << "requests are set apart";
+  EXPECT_TRUE(contains(run("filter flow dead txt 300 20"), "error"));
+  EXPECT_TRUE(contains(run("filter flow dead txt 5 0 30"), "error"));
+  EXPECT_TRUE(contains(run("filter flow dead txt 5 60 2000"), "error"));
+  EXPECT_TRUE(contains(run("filter flow dead txt x"), "syntax"));
+  reload();
+  EXPECT_TRUE(contains(run("filter flow dead txt"), "after 5 unanswered in 20 min"));
+  EXPECT_EQ("> Filter: OK", run("filter flow dead txt off"));
+  EXPECT_TRUE(contains(run("filter flow dead txt"), "(off)"));
+}
+
+TEST_F(PqFilterTest, DeadRequestsFloodOnlyLeavesRoutedPollsAlone) {
+  run("filter flow dead 3 60");
+  EXPECT_EQ("> Filter: OK", run("filter flow dead flood"));
+  EXPECT_EQ(10, forward(req(0x50, 0x47, ROUTE_TYPE_DIRECT), 10, 1000));
+  EXPECT_EQ(4, forward(req(0x50, 0x47, ROUTE_TYPE_FLOOD), 10, 1000));
+  reload();
+  EXPECT_TRUE(contains(run("filter flow dead"), "floods only"));
+  EXPECT_EQ("> Filter: OK", run("filter flow dead all"));
+  EXPECT_EQ(4, forward(req(0x50, 0x47, ROUTE_TYPE_DIRECT), 10, 1000));
+}
+
+// ---- pq3.2: channels without a key ---------------------------------------------------
+
+TEST_F(PqFilterTest, RawHashByteBlocksAChannel) {
+  EXPECT_TRUE(pass(foreignText(0x62)));
+  EXPECT_EQ("> Filter: channel 62 added (hash only)", run("filter channel add hash 62"));
+  EXPECT_FALSE(pass(foreignText(0x62)));
+  EXPECT_TRUE(pass(foreignText(0x63)));
+  EXPECT_EQ("62 (62 hash)", run("filter channel list"));
+  reload();
+  EXPECT_FALSE(pass(foreignText(0x62))) << "survives a reboot";
+  EXPECT_EQ("62 (62 hash): 1", run("filter stats channel"));
+  run("filter channel remove 62");
+  EXPECT_TRUE(pass(foreignText(0x62)));
+
+  run("filter channel add hash a0");
+  EXPECT_EQ("A0 (A0 hash)", run("filter channel list"));
+  EXPECT_EQ("> Filter: channel a0 removed", run("filter channel remove a0"));
+  EXPECT_EQ("> Filter: error channel is #name or Public", run("filter channel add 62")) << "a block by key needs a name";
+  EXPECT_EQ("> Filter: error channel is #name or Public", run("filter channel add hash 6"));
+  EXPECT_EQ("> Filter: error channel is #name or Public", run("filter channel add hash 6g"));
+}
+
+TEST_F(PqFilterTest, AKnownChannelPassesAHashOnlyBlock) {
+  uint8_t h = hashOf("#mine");
+  run(("filter channel add hash " + hex2(h)).c_str());
+  EXPECT_FALSE(pass(groupText("#mine"))) << "not known yet";
+  run("filter watch add #mine");
+  EXPECT_TRUE(pass(groupText("#mine")));
+  EXPECT_FALSE(pass(foreignText(h))) << "a stranger with the same byte stays blocked";
+  EXPECT_TRUE(contains(run("filter stats channel"), "; known channels passed: 1"));
+  run("filter watch remove #mine");
+  EXPECT_FALSE(pass(groupText("#mine")));
+}
+
+TEST_F(PqFilterTest, AHashOnlyBlockStillBlocksTheChannelItNames) {
+  run("filter watch add #mine");
+  run("filter channel add hash #mine");
+  EXPECT_FALSE(pass(groupText("#mine")));
+}
+
+TEST_F(PqFilterTest, APrivateKeyOnTheWatchListIsKnown) {
+  run("filter watch add team deadbeef000000000000000000000000");
+  run("filter channel add hash 62");
+  EXPECT_TRUE(pass(foreignText(hashOf("#x")))) ;
+  // the same key under its real hash byte
+  uint8_t secret[PUB_KEY_SIZE] = { 0xDE, 0xAD, 0xBE, 0xEF };
+  uint8_t h;
+  mesh::Utils::sha256(&h, 1, secret, 16);
+  run(("filter channel add hash " + hex2(h)).c_str());
+  EXPECT_TRUE(pass(foreignText(h)));
+}
+
+TEST_F(PqFilterTest, HashScopeRuleDropsOnlyUnscoped) {
+  EXPECT_EQ("> Filter: OK", run("filter channel scope hash 62 scoped"));
+  filter->setPacketRegion("*");
+  EXPECT_FALSE(pass(foreignText(0x62)));
+  EXPECT_TRUE(pass(foreignText(0x63)));
+  filter->setPacketRegion("lt");
+  EXPECT_TRUE(pass(foreignText(0x62, ROUTE_TYPE_TRANSPORT_FLOOD)));
+  EXPECT_TRUE(contains(run("filter channel scope"), "62 (hash): scoped"));
+  reload();
+  filter->setPacketRegion("*");
+  EXPECT_FALSE(pass(foreignText(0x62)));
+  run("filter channel scope hash 62 lt");
+  filter->setPacketRegion("eu");
+  EXPECT_FALSE(pass(foreignText(0x62, ROUTE_TYPE_TRANSPORT_FLOOD)));
+  EXPECT_EQ("> Filter: OK", run("filter channel scope hash 62 off"));
+  EXPECT_TRUE(pass(foreignText(0x62, ROUTE_TYPE_TRANSPORT_FLOOD)));
+  EXPECT_EQ("> Filter: error no such scope rule", run("filter channel scope hash 62 off"));
+  EXPECT_TRUE(contains(run("filter channel scope hash zz none"), "2 hex digits"));
+}
+
+TEST_F(PqFilterTest, AKeyRuleBeatsAHashRule) {
+  uint8_t h = hashOf("#mine");
+  run(("filter channel scope hash " + hex2(h) + " none").c_str());
+  run("filter channel scope #mine lt");
+  filter->setPacketRegion("lt");
+  EXPECT_TRUE(pass(groupText("#mine", ROUTE_TYPE_TRANSPORT_FLOOD)));
+  EXPECT_FALSE(pass(foreignText(h, ROUTE_TYPE_TRANSPORT_FLOOD)));
+  filter->setPacketRegion("eu");
+  EXPECT_FALSE(pass(groupText("#mine", ROUTE_TYPE_TRANSPORT_FLOOD))) << "its own rule still holds";
+}
+
+TEST_F(PqFilterTest, UnknownChannelsGetTheirOwnBudget) {
+  run("filter flow on");
+  run("filter rate 05 0 0");
+  run("filter watch add #mine");
+  EXPECT_EQ("> Filter: OK", run("filter flow unknown 3 600"));
+  EXPECT_EQ(3, forward(foreignText(0x62), 8, 700));
+  EXPECT_EQ(3, forward(foreignText(0x63), 8, 700)) << "per channel";
+  EXPECT_EQ(8, forward(publicText(), 8, 700)) << "known channels keep the group budget";
+  EXPECT_EQ(8, forward(groupText("#mine"), 8, 700));
+  std::string s = run("filter flow unknown");
+  EXPECT_TRUE(contains(s, "3/600s, drops 10, 2 flows")) << s;
+  EXPECT_TRUE(contains(s, "GRP 62@A0 x5")) << s;
+  EXPECT_TRUE(contains(run("filter flow"), "group 10/12s")) << "the group class is untouched";
+  reload();
+  EXPECT_TRUE(contains(run("filter flow unknown"), "3/600s"));
+  EXPECT_EQ(3, forward(foreignText(0x62), 8, 700));
+  run("filter flow unknown off");
+  EXPECT_EQ(8, forward(foreignText(0x64), 8, 700)) << "back to the group budget";
+}
+
+TEST_F(PqFilterTest, AFiveMinuteBeaconIsCutToAQuarter) {
+  run("filter flow on");
+  run("filter rate 05 0 0");
+  run("filter flow unknown 6 600");
+  forward(foreignText(0x62), 100, 5 * MINUTE);
+  int ok = forward(foreignText(0x62), 96, 5 * MINUTE);   // eight hours, settled
+  EXPECT_GE(ok, 20);
+  EXPECT_LE(ok, 30);
+}
+
+// ---- pq3.2: low battery ----------------------------------------------------------------
+
+TEST_F(PqFilterTest, LowBatteryTightensAndRecovers) {
+  run("filter flow on");
+  run("filter flow group 4 60");
+  EXPECT_EQ("> Filter: OK", run("filter lowbat 3600 3750"));
+  EXPECT_TRUE(filter->wantsBattery());
+  auto feed = [&](uint16_t mv, int n) { for (int i = 0; i < n; i++) filter->sampleBattery(mv, 100 + i * 10); };
+
+  feed(3500, 5);
+  EXPECT_TRUE(pass(req(0x50, 0x47, ROUTE_TYPE_FLOOD, 1))) << "a short sag changes nothing";
+  feed(3500, 1);
+  EXPECT_FALSE(pass(req(0x50, 0x47, ROUTE_TYPE_FLOOD, 1)));
+  EXPECT_TRUE(pass(req(0x50, 0x47, ROUTE_TYPE_FLOOD, 0))) << "a neighbour's own packet still goes out";
+  EXPECT_TRUE(pass(req(0x50, 0x48, ROUTE_TYPE_TRANSPORT_FLOOD, 5))) << "scoped traffic keeps its reach";
+  EXPECT_TRUE(pass(req(0x50, 0x49, ROUTE_TYPE_DIRECT, 3)));
+  EXPECT_FALSE(pass(advert(0x10, NOW_2026, 0))) << "no flood adverts at all";
+  EXPECT_EQ(2, forward(foreignText(0x77, ROUTE_TYPE_TRANSPORT_FLOOD), 4, 1)) << "half the burst of 4";
+  std::string s = run("filter lowbat");
+  EXPECT_TRUE(contains(s, "lowbat LOW, 3500 mV, below 3600/back 3750 mV")) << s;
+  EXPECT_TRUE(contains(s, "drops 2")) << s;
+
+  feed(3700, 10);
+  EXPECT_FALSE(pass(advert(0x20, NOW_2026, 0))) << "between the two nothing changes";
+  feed(3800, 6);
+  EXPECT_TRUE(pass(advert(0x20, NOW_2026, 0)));
+  EXPECT_EQ(4, forward(foreignText(0x78, ROUTE_TYPE_TRANSPORT_FLOOD), 6, 1));
+}
+
+TEST_F(PqFilterTest, LowBatterySparesTheAccessListAndMissingReadings) {
+  run("filter lowbat 3600 3750");
+  for (int i = 0; i < 20; i++) filter->sampleBattery(0, i * 10);
+  EXPECT_TRUE(pass(advert(0x10, NOW_2026, 1))) << "a board without a battery reading never goes low";
+  EXPECT_TRUE(contains(run("filter lowbat"), "no battery reading"));
+  for (int i = 0; i < 6; i++) filter->sampleBattery(3400, i * 10);
+  addClient(acl, 0x40, PERM_ACL_ADMIN);
+  EXPECT_TRUE(pass(login(0x50, 0x40, ROUTE_TYPE_FLOOD, 1)));
+  EXPECT_FALSE(pass(login(0x50, 0x60, ROUTE_TYPE_FLOOD, 1)));
+}
+
+TEST_F(PqFilterTest, LowBatteryCommands) {
+  EXPECT_EQ("> Filter: lowbat off", run("filter lowbat"));
+  EXPECT_FALSE(filter->wantsBattery());
+  EXPECT_TRUE(contains(run("filter lowbat 3600 3500"), "error"));
+  EXPECT_TRUE(contains(run("filter lowbat 100 3500"), "error"));
+  EXPECT_TRUE(contains(run("filter lowbat 3600"), "syntax"));
+  run("filter lowbat 3600 3750");
+  for (int i = 0; i < 6; i++) filter->sampleBattery(3400, i * 10);
+  EXPECT_FALSE(pass(advert(0x10, NOW_2026, 1)));
+  run("filter lowbat off");
+  EXPECT_TRUE(pass(advert(0x10, NOW_2026, 1))) << "off lifts it at once";
+}
+
+// ---- pq3.2: energy, profile hand-over, upgrade ------------------------------------------
+
+TEST_F(PqFilterTest, PowerStats) {
+  EXPECT_EQ("> Filter: saved 0 s of TX, about 0.0 mAh at 120 mA (default)", run("filter stats power"));
+  EXPECT_EQ("> Filter: OK", run("filter power 600"));
+  EXPECT_EQ("> Filter: saved 0 s of TX, about 0.0 mAh at 600 mA", run("filter power"));
+  EXPECT_TRUE(contains(run("filter power 5000"), "error"));
+  EXPECT_TRUE(contains(run("filter power abc"), "error"));
+  reload();
+  EXPECT_TRUE(contains(run("filter power"), "600 mA"));
+  run("filter power off");
+  EXPECT_TRUE(contains(run("filter power"), "(default)"));
+  EXPECT_EQ(1200u, Pq::txDeciMah(3600000, 120)) << "an hour at 120 mA is 120 mAh";
+}
+
+TEST_F(PqFilterTest, ProfileAppliedIsReportedOnce) {
+  EXPECT_FALSE(filter->takeProfileApplied());
+  run("filter profile apply");
+  EXPECT_TRUE(filter->takeProfileApplied());
+  EXPECT_FALSE(filter->takeProfileApplied());
+  reload();
+  EXPECT_FALSE(filter->takeProfileApplied()) << "a reboot does not set the node settings again";
+}
+
+TEST_F(PqFilterTest, APq31PrefsFileKeepsEveryNewPolicyOff) {
+  run("filter hops unscoped 00 1");
+  run("filter channel scope #mine lt");
+  std::vector<uint8_t>& raw = fs.raw(PQ_PREFS_FILE);
+  raw.resize(offsetof(PqPrefs, channel_rule_hash));   // what pq3.1 wrote
+  reload();
+  EXPECT_TRUE(contains(run("filter hops unscoped"), "00: 1"));
+  EXPECT_TRUE(contains(run("filter channel scope"), "#mine: lt"));
+  EXPECT_TRUE(contains(run("filter flow dead txt"), "(off)"));
+  EXPECT_TRUE(contains(run("filter flow unknown"), "(off)"));
+  EXPECT_EQ("> Filter: lowbat off", run("filter lowbat"));
+  EXPECT_TRUE(contains(run("filter flow dead"), "(off)"));
+}
+
+TEST_F(PqFilterTest, NewRepliesFitTheBuffer) {
+  for (const char* c : { "filter profile", "filter flow dead txt", "filter flow unknown", "filter lowbat",
+                         "filter stats power", "filter channel scope x", "filter channel scope hash zz none",
+                         "filter flow dead txt x", "filter lowbat 1" }) {
+    EXPECT_LE(run(c).size(), (size_t)FILTER_REPLY_SIZE - 1) << c;
+  }
+  // MyMesh appends the node settings to this one
+  EXPECT_LE(run("filter profile apply").size() + strlen(", powersaving on, gps period 24h"), (size_t)FILTER_REPLY_SIZE - 1);
 }
 
 int main(int argc, char** argv) {

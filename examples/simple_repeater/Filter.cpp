@@ -161,7 +161,8 @@ bool Filter::allowPacketForward(const mesh::Packet* packet) {
       FilterChannel &ch = _prefs.filter_channels[i];
       if (ch.name[0] == '\0') continue;
       if (channel_hash != ch.channel.hash[0]) continue;
-      if (!_prefs.channel_hash_only[i] && !channelKeyMatch(packet, ch.channel.secret)) continue;
+      if (_prefs.channel_hash_only[i] ? !hashOnlyHit(packet, ch.name, ch.channel.secret)   // PQ-mesh: spares known channels
+                                      : !channelKeyMatch(packet, ch.channel.secret)) continue;
       FilterStat::recordChannel(_cnt, i);
       return drop(packet);
     }
@@ -327,7 +328,14 @@ bool Filter::overFlowLimit(const mesh::Packet* packet) {
   const uint8_t* keys[MAX_CLIENTS];
   int n = trustedKeys(keys, MAX_CLIENTS);
   bool trusted = n > 0 && FlowLimiter::isTrusted(packet, keys, n);
-  FlowResult r = _flow.check(packet, millis(), trusted);
+  bool half = isLow() && !trusted && !packet->isRouteDirect();   // PQ-mesh: low battery
+  uint8_t type = packet->getPayloadType();
+  if (_pq.unknown_burst > 0 && (type == PAYLOAD_TYPE_GRP_TXT || type == PAYLOAD_TYPE_GRP_DATA) && !knownChannel(packet)) {
+    if (_unknown.check(packet, millis(), false, half).allowed) return false;
+    Pq::bump(_pqc.unknown);
+    return true;
+  }
+  FlowResult r = _flow.check(packet, millis(), trusted, half);
   if (!r.tracked || r.allowed) return false;
   FilterStat::recordFlow(_cnt, r.cls, packet->isRouteDirect(), r.machine, r.trusted);
   return true;
@@ -403,14 +411,15 @@ bool Filter::hasPriority(const mesh::Packet* packet) {
 }
 
 void Filter::handleCommand(FILESYSTEM* fs, char* command, char* reply) {
-  const char* parts[6];
-  int n = mesh::Utils::parseTextParts(command, parts, 6, ' ');
+  const char* parts[7];
+  int n = mesh::Utils::parseTextParts(command, parts, 7, ' ');
 
   if (n <= 1) {
     FilterStat::formatSummary(reply, FILTER_REPLY_SIZE, _cnt, _prefs.filter_enabled, _prefs.dryrun);
   }
 
   if (handlePqCommand(fs, parts, n, reply)) return;   // PQ-mesh commands (FilterPq.cpp)
+  if (n > 6) n = 6;   // the seventh part is for PQ-mesh commands only
 
   if (n == 2) {
     if (strcmp(parts[1], "help") == 0) {
@@ -570,7 +579,7 @@ void Filter::handleCommand(FILESYSTEM* fs, char* command, char* reply) {
       if (strcmp(parts[2], "list") == 0) {
         listChannelNames(reply, FILTER_REPLY_SIZE);
       } else if (n >= 5 && strcmp(parts[2], "add") == 0 && strcmp(parts[3], "hash") == 0) {
-        if (!validChannelName(parts[4])) {
+        if (!validChannelName(parts[4]) && !Pq::parseHashByte(parts[4], nullptr)) {
           strcpy(reply, FILTER_CHANNEL_NAME_ERR);
         } else if (addChannel(parts[4], true)) {
           snprintf(reply, FILTER_REPLY_SIZE, "> Filter: channel %s added (hash only)", parts[4]);
@@ -1032,7 +1041,12 @@ void Filter::formatResponse(char *reply, ResponseType rtype) {
 // that does not fit the slot is refused: load() derives the key from the stored
 // name, so a cut-off name would block another channel after a reboot.
 bool Filter::addChannel(const char* name, bool hash_only) {
-  if (!validChannelName(name) || strlen(name) >= sizeof(FilterChannel::name)) return false;
+  // PQ-mesh: a hash-only entry may be the hash byte itself ("62")
+  uint8_t raw_hash = 0;
+  char raw_name[3];
+  bool raw = hash_only && Pq::parseHashByte(name, &raw_hash, raw_name);
+  if (raw) name = raw_name;
+  if ((!raw && !validChannelName(name)) || strlen(name) >= sizeof(FilterChannel::name)) return false;
 
   int free_slot = -1;
   for (int i=0; i<FILTER_CHANNEL_COUNT; i++) {
@@ -1048,13 +1062,20 @@ bool Filter::addChannel(const char* name, bool hash_only) {
 
   FilterChannel &ch = _prefs.filter_channels[free_slot];
   strncpy(ch.name, name, sizeof(ch.name)-1);
-  getChannelHash(name, &ch.channel);
+  if (raw) {
+    memset(&ch.channel, 0, sizeof(ch.channel));
+    ch.channel.hash[0] = raw_hash;
+  } else {
+    getChannelHash(name, &ch.channel);
+  }
   _prefs.channel_hash_only[free_slot] = hash_only;
   return true;
 }
 
 bool Filter::removeChannel(const char* name) {
   if (name == nullptr || name[0] == '\0') return false;
+  char raw_name[3];
+  if (Pq::parseHashByte(name, nullptr, raw_name)) name = raw_name;   // a raw hash byte, any case
 
   for (int i=0; i<FILTER_CHANNEL_COUNT; i++) {
     FilterChannel &ch = _prefs.filter_channels[i];
@@ -1128,6 +1149,7 @@ void Filter::listChannelNames(char *out_buf, size_t out_size, bool with_counts) 
       b.add("None");
       return;
     }
+    if (with_counts && _pqc.hash_pass > 0) b.add("; known channels passed: %lu", (unsigned long)_pqc.hash_pass);
     b.markTruncated("..");
 }
 
@@ -1255,8 +1277,15 @@ bool Filter::load(FILESYSTEM* fs) {
   for (int i = 0; i < FILTER_CHANNEL_COUNT; i++) {
     FilterChannel& ch = _prefs.filter_channels[i];
     ch.name[sizeof(ch.name) - 1] = '\0';
-    if (ch.name[0] != '\0') getChannelHash(ch.name, &ch.channel);   // the MAC check needs the right key
     _prefs.channel_hash_only[i] = constrain(_prefs.channel_hash_only[i], 0, 1);
+    uint8_t raw_hash;
+    if (Pq::parseHashByte(ch.name, &raw_hash)) {   // PQ-mesh: a raw hash byte has no key
+      memset(&ch.channel, 0, sizeof(ch.channel));
+      ch.channel.hash[0] = raw_hash;
+      _prefs.channel_hash_only[i] = 1;
+    } else if (ch.name[0] != '\0') {
+      getChannelHash(ch.name, &ch.channel);   // the MAC check needs the right key
+    }
   }
   for (int i = 0; i < FILTER_WATCH_COUNT; i++) {
     FilterChannel& ch = _prefs.watch_channels[i];
