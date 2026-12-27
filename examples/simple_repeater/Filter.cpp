@@ -12,7 +12,7 @@ static const char FILTER_STATS_HELP[] =
 static const char FILTER_FLOW_HELP[] =
     "> filter flow [ on | off | clear | direct <on|off> | acl <1-16> | <req|conv|group|anon> <burst 0-255> <secs 1-3600> ]";
 static const char FILTER_PATH_HELP[] =
-    "> filter path [ list | add | remove ] <hex prefix, 2-8 digits>";
+    "> filter path [ list | add | remove ] <hex prefix, 2-8 digits> | first [1-3 | off]";
 static const char FILTER_RULE_HELP[] =
     "> filter sender|text [ list | add <pattern> [secs] [prob] | remove <pattern> ]";
 static const char FILTER_WATCH_HELP[] =
@@ -44,6 +44,7 @@ static_assert(sizeof(FILTER_ALLOW_HELP) <= FILTER_REPLY_SIZE, "filter allow help
 static_assert(sizeof(FILTER_FLOW_HELP) <= FILTER_REPLY_SIZE, "filter flow help text no longer fits the reply buffer");
 
 bool Filter::drop(const mesh::Packet* packet) {
+  pqUndo();   // PQ-mesh: a packet dropped later uses up no throttle and no dead-target count
   // The airtime this drop saves is what the repeater would have billed for
   // relaying it; in dry-run it is what the drop *would* save.
   if (_radio != nullptr) {
@@ -94,9 +95,15 @@ bool Filter::allowPacketForward(const mesh::Packet* packet) {
     return drop(packet);
   }
 
+  // PQ-mesh path checks: loops, made-up hops, a neighbour over its airtime
+  if (pqGate(packet, type)) {
+    if (have_src) FilterStat::recordSrc(_cnt, src);
+    return drop(packet);
+  }
+
   // blocked path prefixes (a rogue upstream repeater)
-  int path_slot = FilterPath::findMatch(packet->path, packet->getPathHashSize(), packet->getPathHashCount(),
-                                        _prefs.path_block, FILTER_PATH_COUNT);
+  int path_slot = FilterPath::findMatchFirst(packet->path, packet->getPathHashSize(), packet->getPathHashCount(),
+                                             _pq.path_first, _prefs.path_block, FILTER_PATH_COUNT);
   if (path_slot >= 0) {
     FilterStat::recordPath(_cnt, path_slot);
     if (have_src) FilterStat::recordSrc(_cnt, src);
@@ -498,6 +505,7 @@ void Filter::handleCommand(FILESYSTEM* fs, char* command, char* reply) {
                                       _advert.getCount(), _advert.getCapacity());
       } else if (strcmp(parts[2], "path") == 0) {
         FilterStat::formatPathList(reply, FILTER_REPLY_SIZE, _prefs.path_block, &_cnt);
+        appendPathFirstStats(reply);   // PQ-mesh
       } else if (strcmp(parts[2], "air") == 0) {
         FilterStat::formatStatsAir(reply, FILTER_REPLY_SIZE, _cnt);
       } else if (strcmp(parts[2], "sender") == 0) {
@@ -1166,6 +1174,7 @@ bool Filter::load(FILESYSTEM* fs) {
   _rng_state ^= (_rtc->getCurrentTime() << 1) | 1u;
   // per-boot salt for the advert limiter's probes (it forgets every origin)
   _advert.setSalt(_rng_state ^ ((uint32_t)nextRandom() << 24) ^ ((uint32_t)nextRandom() << 8));
+  _advtime.setSalt(_rng_state ^ ((uint32_t)nextRandom() << 16) ^ nextRandom());   // PQ-mesh
   loadPq(fs);   // its own file, read whether or not the filter prefs exist
 
   if (fs == nullptr || !fs->exists(FILTER_PREFS_FILE)) {

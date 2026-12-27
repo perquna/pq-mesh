@@ -425,7 +425,7 @@ TEST_F(PqFilterTest, AdvertReplayAndFutureDates) {
 
 TEST_F(PqFilterTest, AdvertTimeCommands) {
   EXPECT_EQ("> Filter: OK", run("filter advert time 120"));
-  EXPECT_EQ("> Filter: error <skew minutes> range is 1-1440", run("filter advert time 0"));
+  EXPECT_EQ("> Filter: error <skew minutes> range is 1-10080", run("filter advert time 0"));
   EXPECT_EQ("> Filter: advert time check off", run("filter advert time off"));
   EXPECT_EQ("> Filter: OK", run("filter advert 40")) << "the DMC window is unchanged";
 }
@@ -630,8 +630,8 @@ TEST(PqProfile, OnlyPqSettingsAlsoCountAsConfigured) {
 }
 
 TEST_F(PqFilterTest, ProfileCommands) {
-  EXPECT_EQ("> Profile: hops 00/01/07/08 12,06 0; unscoped 00/07 2,04 3; flow+direct,sweep 10/60,dead 6/60,"
-            "txt 10/60/30; discover 4/120; advert 40h+time; malformed; age 60",
+  EXPECT_EQ("> Profile: hops 00/01/07/08 12,06 0; unscoped 00/07 2,04 3,05 8; flow+direct,sweep 10/60,dead 6/60,"
+            "txt 10/60/30; disc 4/120; adv 40h+time; loop; malf; age 60",
             run("filter profile"));
   run("filter key add 0b0c0d0e");
   EXPECT_EQ("> Filter: recommended profile applied", run("filter profile apply"));
@@ -978,6 +978,81 @@ TEST_F(PqFilterTest, NewRepliesFitTheBuffer) {
   }
   // MyMesh appends the node settings to this one
   EXPECT_LE(run("filter profile apply").size() + strlen(", powersaving on, gps period 24h"), (size_t)FILTER_REPLY_SIZE - 1);
+}
+
+// ---- pq3.3 -------------------------------------------------------------------
+
+// A pq3.2 settings file ends where the pq3.3 fields begin, without padding.
+static_assert(offsetof(PqPrefs, loop_check) == 886, "the pq3.2 part of PqPrefs moved");
+
+TEST_F(PqFilterTest, UpgradeFromPq32KeepsSettingsAndNewChecksStartOff) {
+  run("filter profile apply");
+  run("filter lowbat 3500 3700");
+  fs.raw(PQ_PREFS_FILE).resize(offsetof(PqPrefs, loop_check));
+  reload();
+  EXPECT_TRUE(contains(run("filter lowbat"), "3500"));
+  EXPECT_TRUE(contains(run("filter hops unscoped"), "05"));
+  EXPECT_EQ("> Filter: loop check off", run("filter loop"));
+  EXPECT_EQ("> Filter: air gate off", run("filter air gate"));
+  EXPECT_EQ("> Filter: path match any hop", run("filter path first"));
+  EXPECT_EQ("> Filter: forged run 3", run("filter forged run"));
+}
+
+TEST_F(PqFilterTest, ProfileHopsLoopsAndAdvertSkew) {
+  run("filter profile apply");
+  EXPECT_EQ("> Filter: loop check on", run("filter loop"));
+  EXPECT_EQ("> Filter: air gate off", run("filter air gate"));
+  EXPECT_TRUE(contains(run("filter advert time"), "skew 4320 min"));
+  EXPECT_TRUE(pass(make(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_GRP_TXT, 7)));
+  EXPECT_FALSE(pass(make(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_GRP_TXT, 9)));
+}
+
+// A repeater whose clock jumped 28 h ahead (nRF52 millis() wrap) stays visible.
+TEST_F(PqFilterTest, ProfileKeepsAdvertsOfAJumpedClock) {
+  run("filter profile apply");
+  EXPECT_TRUE(pass(advert(1, NOW_2026 + 28 * 3600)));
+  EXPECT_FALSE(pass(advert(101, NOW_2026 + 100 * 3600)));
+}
+
+TEST_F(PqFilterTest, LongestKeyRuleWins) {
+  run("filter advert 0");
+  std::string wide = "filter key add 01020304", narrow = "filter key add 0102030405060708 60";
+  ASSERT_EQ("> Filter: OK", run(narrow.c_str()));
+  ASSERT_EQ("> Filter: OK", run(wide.c_str()));   // added later, blocks
+  EXPECT_TRUE(pass(advert(1, NOW_2026))) << "the narrow rule only throttles";
+  EXPECT_FALSE(pass(advert(1, NOW_2026 + 1)));
+}
+
+TEST_F(PqFilterTest, DroppedPacketGivesTheKeyThrottleBack) {
+  run("filter key add 01020304 60");
+  run("filter hops 04 3");
+  EXPECT_FALSE(pass(advert(1, NOW_2026, 9))) << "over the hop limit";
+  EXPECT_TRUE(pass(advert(1, NOW_2026, 1))) << "the dropped copy used up no throttle";
+  EXPECT_FALSE(pass(advert(1, NOW_2026 + 1, 1)));
+}
+
+TEST_F(PqFilterTest, ResetInPlaceRestoresEveryDefault) {
+  run("filter profile apply");
+  run("filter forged add 011e,01c8");
+  run("filter air limit 7");
+  run("filter reset");
+  EXPECT_EQ("> Filter: loop check off", run("filter loop"));
+  EXPECT_EQ("> Filter: forged list empty, inactive", run("filter stats forged"));
+  run("filter reset stats");
+  std::vector<uint8_t> after = fs.raw(PQ_PREFS_FILE);
+  std::unique_ptr<PqPrefs> fresh(new PqPrefs());
+  PqPrefs got;
+  ASSERT_EQ(sizeof(PqPrefs), after.size());
+  memcpy(&got, after.data(), sizeof(got));
+  EXPECT_EQ(fresh->air.limit, got.air.limit);
+  EXPECT_EQ(fresh->advert_skew_mins, got.advert_skew_mins);
+  EXPECT_EQ(fresh->hops_unscoped[5], got.hops_unscoped[5]);
+  EXPECT_EQ(fresh->sweep_targets, got.sweep_targets);
+}
+
+TEST_F(PqFilterTest, HelpPqAndStatsPqFit) {
+  EXPECT_TRUE(contains(run("filter help pq"), "profile"));
+  EXPECT_LT(run("filter stats pq").size(), (size_t)FILTER_REPLY_SIZE);
 }
 
 int main(int argc, char** argv) {

@@ -20,8 +20,15 @@ struct TxBudget {
     unsigned long add = (unsigned long)(elapsed * duty_cycle);
     if (add > 0) {
       budget_ms += add;
-      if (budget_ms > max_budget) budget_ms = max_budget;
-      last_update = now;
+      if (budget_ms >= max_budget) {
+        budget_ms = max_budget;
+        last_update = now;
+      } else {
+        // Advance only by the time whole milliseconds were paid for, so the
+        // fraction carries over instead of being lost on every call.
+        unsigned long paid = (unsigned long)(add / duty_cycle);
+        last_update += paid < elapsed ? paid : elapsed;
+      }
     }
   }
 

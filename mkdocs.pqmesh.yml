@@ -1,0 +1,68 @@
+# The PQ-mesh site, https://perquna.github.io/pq-mesh/
+# Home page: pqmesh-docs/index.md. The other pages come from docs/ and
+# PQMESH_CHANGELOG.md through scripts/pqmesh_site_hook.py.
+site_name: PQ-mesh
+site_description: MeshCore repeater firmware with filters against floods, polling and spam. Flash guide, user manual and command reference.
+site_url: https://perquna.github.io/pq-mesh/
+repo_url: https://github.com/perquna/pq-mesh
+repo_name: perquna/pq-mesh
+docs_dir: pqmesh-docs
+site_dir: site-pqmesh
+
+theme:
+  name: material
+  logo: _assets/pqmesh.svg
+  favicon: _assets/pqmesh.svg
+  font: false
+  features:
+    - content.code.copy
+    - navigation.tabs
+    - navigation.top
+    - search.highlight
+    - search.suggest
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+
+extra_css:
+  - _assets/pqmesh.css
+
+hooks:
+  - scripts/pqmesh_site_hook.py
+
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - tables
+  - sane_lists
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+      toc_depth: 3
+
+plugins:
+  - search
+
+validation:
+  links:
+    anchors: warn
+
+nav:
+  - Home: index.md
+  - Flash and run: flash.md
+  - User manual: manual.md
+  - Filter reference: filter-reference.md
+  - All commands: commands.md
+  - What changed: changelog.md

@@ -6,6 +6,9 @@
 #include <helpers/ClientACL.h>
 #include <helpers/TxtDataHelpers.h>
 
+#include <new>
+#include <type_traits>
+
 #include "AdvertLimiter.h"
 #include "BatteryGate.h"
 #include "ChannelKey.h"
@@ -118,7 +121,11 @@ class Filter {
   BatteryGate _low;                  // low-battery state; "suspended" = stricter filtering on
   uint32_t _uptime = 0;              // from the last battery sample
   bool _profile_applied = false;     // tells MyMesh to apply the power side of the profile
-  Pq::AdvertClock _aclock;
+  AdvertTime _advtime;
+  AirMeter _air;                   // airtime heard per neighbour, past hour
+  const float *_freq = nullptr;    // MHz, for the legal airtime limit
+  int8_t _key_undo = -1;           // key rule whose throttle the current packet used
+  uint32_t _key_undo_last = 0;
   Pq::DiscoverGate _discover;
   uint32_t _key_last[PQ_KEY_COUNT];
   const char *_region = nullptr;   // the packet's region name, set per packet by MyMesh
@@ -131,6 +138,17 @@ class Filter {
 
   bool pqTrusted(const mesh::Packet *packet);
   bool pqEarly(const mesh::Packet *packet);
+  void pqUndo();
+  bool pqGate(const mesh::Packet *packet, uint8_t type);
+  bool airGateDrops(const mesh::Packet *packet, uint8_t type);
+  uint32_t airLimit() const;   // tenths of a percent of an hour, 0 = none
+  void formatAirLimit(char *out, size_t cap) const;
+  void formatAir(char *reply);
+  void formatAirGateStats(char *reply);
+  void formatPathFirst(char *reply) const;
+  void appendPathFirstStats(char *reply) const;
+  void handleAirCommand(FILESYSTEM *fs, const char **parts, int n, char *reply);
+  void handleForgedCommand(FILESYSTEM *fs, const char **parts, int n, char *reply);
   bool pqFlood(const mesh::Packet *packet, uint8_t type);
   void pqRelayed(const mesh::Packet *packet, uint8_t type);
   bool knownChannel(const mesh::Packet *packet);
@@ -211,8 +229,14 @@ public:
     resetPq();
   }
   void setRadio(mesh::Radio *radio) { _radio = radio; }
+  void setFrequency(const float *mhz) { _freq = mhz; }
+  // Every packet received, duplicates included, for `filter air`.
+  void recordHeard(const mesh::Packet *packet, uint32_t airtime_ms);
   void resetPrefs(void) {
-    _prefs = FilterPrefs();
+    // Rebuilt in place: `_prefs = FilterPrefs()` puts a 2 KB temporary on the
+    // stack, and the nRF52 loop task has only 4 KB (DMC issue 155).
+    static_assert(std::is_trivially_destructible<FilterPrefs>::value, "resetPrefs() skips the destructor");
+    new (&_prefs) FilterPrefs();
     _advert.setWindowHours(0);
     _advert.clear();
     _flow.clear();

@@ -74,6 +74,9 @@ that setting actually dropped. See [Statistics](#statistics).
 | `filter hops unscoped` / `filter hops unscoped <type> <max\|off>` | Hop limits for unscoped floods (see [Unscoped hop limits](#unscoped-hop-limits)) |
 | `filter multipart` / `filter multipart on\|off` | Hop limits of the wrapped type for MULTIPART (see [Multipart check](#multipart-check)) |
 | `filter key list` / `filter key add <hex> [secs]` / `filter key remove <hex>` / `filter key clear` | Full-key rules for adverts and logins (see [Full-key rules](#full-key-rules)) |
+| `filter air` / `filter air gate on\|off` / `filter air limit <1-100\|auto>` / `filter air clear` | Airtime per neighbour, and a gate at the limit (see [Airtime per Neighbour](#airtime-per-neighbour)) |
+| `filter loop` / `filter loop on\|off` | Drop floods that went round a loop of repeaters (see [Loop Check](#loop-check)) |
+| `filter forged list [from]` / `add <hash,...>` / `remove <hash,...>` / `clear` / `run <2-8>` | Drop channel spam with made-up hops (see [Made-Up Hops](#made-up-hops)) |
 | `filter discover` / `filter discover <max> <secs>` / `off` | Limit this repeater's discovery replies (see [Discovery replies](#discovery-replies)) |
 | `filter channel scope` / `filter channel scope [hash] <channel> <regions\|*\|scoped\|none>` / `[hash] <channel> off` | Per-channel scope rules (see [Channel scope rules](#channel-scope-rules)) |
 | `filter channel only` / `filter channel only <channel,...>` / `off` | Channel allowlist (see [Channel allowlist](#channel-allowlist)) |
@@ -81,6 +84,7 @@ that setting actually dropped. See [Statistics](#statistics).
 | `filter profile` / `filter profile apply` | Show or apply the recommended profile (see [Recommended profile](#recommended-profile)) |
 | `filter path list` | Blocked path prefixes |
 | `filter path add <hex>` / `filter path remove <hex>` | Block or unblock a path prefix |
+| `filter path first [1-3 \| off]` | Match the prefixes against only the first hops (see [First hops only](#first-hops-only)) |
 | `filter sender list` | Sender rules, in evaluation order |
 | `filter sender add <name> [secs] [prob]` | Block, throttle or dose a sender (see [Sender and text rules](#sender-and-text-rules)) |
 | `filter sender remove <name>` | Remove a sender rule |
@@ -100,6 +104,8 @@ The same list is available on the device:
 filter help
 > filter [help|on|off|reset|dryrun|types|count|stats|hops|rate|channel|hash|malformed|advert|path|sender|text|watch|allow|age|snr|flow|key|multipart|discover]
 ```
+
+`filter help pq` lists the PQ-mesh commands.
 
 Commands that change a setting reply `> Filter: OK` unless noted otherwise.
 
@@ -592,7 +598,7 @@ A repeater that already has settings keeps them.
 
 ```text
 filter profile
-> Profile: hops 00/01/07/08 12,06 0; unscoped 00/07 2,04 3; flow+direct,sweep 10/60,dead 6/60,txt 10/60/30; discover 4/120; advert 40h+time; malformed; age 60
+> Profile: hops 00/01/07/08 12,06 0; unscoped 00/07 2,04 3,05 8; flow+direct,sweep 10/60,dead 6/60,txt 10/60/30; disc 4/120; adv 40h+time; loop; malf; age 60
 filter profile apply
 > Filter: recommended profile applied, powersaving on
 ```
@@ -604,12 +610,14 @@ filter profile apply
 | `filter hops` GRP_DATA | 0 | 8 |
 | `filter hops unscoped` REQ, ANON_REQ | 2 | same as `filter hops` |
 | `filter hops unscoped` ADVERT | 3 | same as `filter hops` |
+| `filter hops unscoped` GRP_TXT | 8 | same as `filter hops` |
+| `filter loop` | on | off |
 | `filter flow` / `flow direct` | on / on (default classes, `acl` 4) | off / off |
 | `filter flow sweep` | 10 targets per 60 min | off |
 | `filter flow dead` | after 6, 1 per 60 min, floods only | off |
 | `filter flow dead txt` | after 10 in 60 min, 1 per 30 min | off |
 | `filter discover` | 4 per 120 s | off (MeshCore's own limit) |
-| `filter advert time` | on, 60 min | off |
+| `filter advert time` | on, 4320 min (3 days) | off |
 | `filter advert` | 40 h | off |
 | `filter malformed` | on | off |
 | `filter age` | 60 min | off |
@@ -682,6 +690,9 @@ filter key clear
 filter stats key
 ```
 
+* When several rules match, the longest prefix wins, so a narrow rule can make
+  an exception to a broad one.
+* A packet that a later rule drops does not use up the throttle.
 * Applies to flood and direct packets, before the access-list exemption, so a
   rule beats the access list.
 * Other packet types carry at most one byte of their sender and are never
@@ -888,16 +899,152 @@ filter advert time
 
 Remembers, per advert origin, the newest timestamp relayed. An advert whose
 timestamp is not newer is a **replay** (an old advert sent again) and is
-dropped; one dated more than the skew (default 60 min, 1-1440) ahead of this
+dropped; one dated more than the skew (default 60 min, 1-10080) ahead of this
 repeater's clock is **future-dated** and dropped too.
 
 * Origins whose clock is unset (timestamps before 2025) are never judged as
   replays, so a node that reboots without a clock still gets through.
 * The future check needs this repeater's clock set; with an unset clock only
   replays are judged.
-* The memory is in RAM, forgets an origin after 72 hours, and starts empty
+* nRF52 repeaters on firmware without the clock fix of pq3.3 run 28 hours ahead
+  for every 48.5 days of uptime. The recommended profile uses a skew of 3 days,
+  so their adverts still pass.
+* The memory holds 256 origins, is in RAM, forgets an origin after 72 hours, and starts empty
   after a reboot. It works next to the advert window (`filter advert
   <hours>`), which limits how often an origin's adverts pass.
+
+## Loop Check
+
+A flood that went round a loop of repeaters carries the same repeater in its
+path twice. With the loop check on, the repeater does not relay such a flood:
+
+```text
+filter loop
+> Filter: loop check off
+filter loop on
+> Filter: loop check on
+```
+
+Only paths with 2- or 3-byte hashes are checked. With 1-byte hashes two
+different repeaters share a hash once in 256, so on a long path a repeat does
+not show a loop, and those floods are never touched. Direct-routed packets and
+priority packets of ACL contacts are never affected.
+
+The core setting `set loop.detect` only looks for *this* repeater's own ID in
+the path. The loop check catches a loop between any repeaters on the way,
+before the packet comes round to this one.
+
+The check runs right after the [minimum path hash size](#minimum-path-hash-size)
+and before the path block, hop limits and rate limits, so a looped flood never
+uses up the rate budget of its packet type. It follows `filter on` / `filter off`
+and [dry-run](#dry-run), and its drops count toward the saved airtime. Drops
+are reported by `filter stats loop`.
+
+Default:
+
+```text
+off
+```
+
+## Made-Up Hops
+
+A sender writes the start of its own path, so spam can carry hops it never took.
+One known generator puts 3 to 6 made-up hops in front, all from one fixed list
+of real repeater hashes. One such hop says nothing; several in a row do. `filter
+forged` drops a channel flood (GRP_TXT or GRP_DATA) when the **first 3 hops are
+all on your list**, in any order:
+
+```text
+filter forged add 011e,01c8,0490
+> Filter: forged added 3, already listed 0, total 3/128
+filter forged list
+011E,01C8,0490
+filter forged remove 01c8
+> Filter: forged removed 1, not listed 0, total 2/128
+filter forged clear
+> Filter: forged list cleared
+```
+
+* A hash is 4 or 6 hex digits (2 or 3 bytes); up to **128** fit. Separate them
+  with commas, **without spaces**. One bad hash, or more than fit, and the whole
+  command changes nothing.
+* The list is empty, and the rule inactive, until you fill it.
+* A hop is only compared with entries of its own width: `011E` never matches the
+  3-byte hop `011E8D`. Paths with 1-byte hops never match.
+* `filter forged run <2-8>` sets how many hops from the start must be listed
+  (default 3). A path shorter than that is relayed.
+* Adverts, direct messages, logins and every other type are left alone, and so are
+  direct-routed packets.
+* Nothing is decrypted, so it also works on channels this repeater has no key for.
+  For the same reason `filter allow` cannot make an exception to it.
+* A long list is read in pages: a reply ending in `more: <n>` goes on with
+  `filter forged list <n>`.
+
+This differs from [`filter path`](#blocked-path-prefixes), which drops a flood of
+any type when any **one** hop matches. Do not put this list there: these are real
+repeaters, and everything passing through them would be dropped.
+
+**The list holds real repeaters.** A sender whose traffic really starts at three
+of them in a row is dropped too. Build the list from spam you see yourself, try
+it with `filter dryrun on` first, and leave out the repeaters real routes near
+you start with. Dutch-MeshCore publishes a list for a generator active on the
+Dutch channels in its own filter reference.
+
+Drops are reported by `filter stats forged`.
+
+## Airtime per Neighbour
+
+The repeater adds up how long each neighbour has been transmitting over the past
+hour. The last hop of a flood's path is the repeater it was just heard from, so
+every copy received counts for that hop, duplicates and dropped packets included.
+
+```text
+filter air
+> Air: limit 10%, gate off
+A1B2 11.4% over, C3D4 4.1%, 0E1F 0.6%
+```
+
+With the gate on, a neighbour that reaches the limit is cut off: channel messages
+(GRP_TXT), channel data (GRP_DATA) and adverts that come in through it are no
+longer relayed, until enough of its airtime is over an hour old.
+
+```text
+filter air gate on
+> Filter: air gate on
+filter air limit
+> Filter: air limit auto (10%)
+```
+
+* The gate is **off** by default. The meter always runs, also with `filter off`.
+* `auto` is the legal duty cycle of the tuned frequency: 10% (360 seconds an hour)
+  on 869.4-869.65 MHz. Outside 863-870 MHz there is none, and the gate does
+  nothing until you set a limit: `filter air limit <1-100>`.
+* Direct messages, logins and their replies, direct-routed packets and channels on
+  the active channel allowlist still pass.
+* A neighbour that keeps sending stays blocked: what is dropped is metered too.
+* Neighbours are told apart by the first 2 bytes of their hash. Floods with 1-byte
+  hops, or without a hop yet, are neither metered nor gated.
+* The 32 busiest neighbours are kept, in RAM: after a reboot, or
+  `filter air clear`, counting starts at zero.
+* Time expires in steps of 5 minutes, so the window is 55 to 60 minutes.
+* On a repeater with a second radio preset, only the home preset is metered.
+
+**Before you turn the gate on:**
+
+* **A dropped message is gone.** A copy of it arriving through another neighbour
+  counts as a duplicate and is not relayed either.
+* **It hits busy repeaters, not only bad ones.** A well-placed repeater mostly
+  sends other people's traffic. Look at `filter air` for a few days first, or use
+  `filter dryrun on` (which holds for the whole filter).
+* **Hops can be made up.** Someone in direct range can end a path with another
+  repeater's hash and use up its airtime here. Channel floods made up entirely of
+  hops on the [`filter forged`](#made-up-hops) list are not counted, so fill that
+  list; other made-up hops are.
+* **It is an indication, not proof.** Packets that name no sender are missed, and
+  the EU rules allow other techniques instead of a duty cycle.
+
+Drops are reported by `filter stats air gate`; `filter stats air` is still the
+airtime saved by the whole filter.
 
 ---
 
@@ -955,6 +1102,42 @@ Two things to know:
   or drop 1-byte traffic altogether with `filter hash 2`.
 
 Drops per prefix are reported by `filter stats path`.
+
+## First hops only
+
+The first entries of a path are the repeaters where a packet entered the mesh;
+the later ones only passed it on. To drop traffic that *comes from* a known-bad
+area without hitting traffic that merely *travels through* it, match the
+prefixes against the first hops only:
+
+```text
+filter path first 2
+> Filter: path match first 2 hops
+filter path first off
+> Filter: path match any hop
+```
+
+* `<n>` is 1 to 3: entry 1 is the first repeater that relayed the packet. A
+  path shorter than `<n>` is checked whole.
+* The same list is used; the setting only changes which entries are compared.
+  `off` (the default) compares every entry, as before.
+* Matching is otherwise unchanged, the 1-byte rule included: a 2-digit prefix
+  matches a 1-byte entry, a longer one never does. That rule stays because a
+  1-byte hash is shared by about one repeater in 256; looking at only the first
+  hops makes a chance match less likely than in the whole path, not unlikely
+  enough to cut a full repeater ID down to one byte. To catch 1-byte traffic
+  entering through an area, add its repeaters' 2-digit prefixes, knowing each
+  one also catches every other repeater starting with them.
+* It applies to every flood packet the path list applies to; direct and
+  priority packets are never touched.
+
+**The path is not proof of where a packet came from.** Each repeater adds its
+own ID, but the sender writes the start of the path and can put any IDs there,
+or none. A sender that wants to can make its traffic look as if it entered
+somewhere else, so this is a way to cut down a nuisance, not a guarantee.
+
+`filter stats path` gets a second line with how many packets were relayed
+because the blocked prefix was only further along their path.
 
 ---
 
@@ -1679,6 +1862,7 @@ filter flow dead flood
 filter flow dead txt 10 60 30
 filter hops unscoped 04 3
 filter advert time on
+filter loop on
 ```
 
 ## Blocking a Noisy Channel

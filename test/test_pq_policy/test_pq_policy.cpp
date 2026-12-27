@@ -365,66 +365,6 @@ TEST(PqDiscover, MaxPerWindow) {
 
 // ---- advert clock ---------------------------------------------------------------------
 
-TEST(PqAdvertClock, ReplayOfAnOlderAdvertIsCaught) {
-  Pq::AdvertClock c;
-  mesh::Packet fresh = advert(0x20, NOW_2026);
-  EXPECT_EQ(Pq::AdvertClock::OK, c.judge(&fresh, NOW_2026, 60, 1000));
-  c.record(&fresh, 1000);
-  mesh::Packet same = advert(0x20, NOW_2026);
-  mesh::Packet older = advert(0x20, NOW_2026 - 3600);
-  mesh::Packet newer = advert(0x20, NOW_2026 + 600);
-  EXPECT_EQ(Pq::AdvertClock::REPLAY, c.judge(&same, NOW_2026 + 3600, 60, 5000));
-  EXPECT_EQ(Pq::AdvertClock::REPLAY, c.judge(&older, NOW_2026 + 3600, 60, 5000));
-  EXPECT_EQ(Pq::AdvertClock::OK, c.judge(&newer, NOW_2026 + 3600, 60, 5000));
-}
-
-TEST(PqAdvertClock, FutureDatedBeyondTheSkew) {
-  Pq::AdvertClock c;
-  mesh::Packet ahead = advert(0x20, NOW_2026 + 2 * 3600);
-  mesh::Packet near = advert(0x21, NOW_2026 + 30 * 60);
-  EXPECT_EQ(Pq::AdvertClock::FUTURE, c.judge(&ahead, NOW_2026, 60, 1000));
-  EXPECT_EQ(Pq::AdvertClock::OK, c.judge(&near, NOW_2026, 60, 1000));
-}
-
-TEST(PqAdvertClock, OurUnsetClockSkipsTheFutureCheck) {
-  Pq::AdvertClock c;
-  mesh::Packet ahead = advert(0x20, NOW_2026);
-  EXPECT_EQ(Pq::AdvertClock::OK, c.judge(&ahead, 1000, 60, 1000));
-}
-
-TEST(PqAdvertClock, OriginsWithAnUnsetClockAreNeverReplays) {
-  Pq::AdvertClock c;
-  mesh::Packet boot1 = advert(0x20, 5000);
-  c.record(&boot1, 1000);
-  mesh::Packet boot2 = advert(0x20, 100);   // rebooted, clock from zero again
-  EXPECT_EQ(Pq::AdvertClock::OK, c.judge(&boot2, NOW_2026, 60, 2000));
-}
-
-TEST(PqAdvertClock, ForgetsAfterThreeDays) {
-  Pq::AdvertClock c;
-  mesh::Packet a = advert(0x20, NOW_2026);
-  c.record(&a, 1000);
-  EXPECT_EQ(Pq::AdvertClock::REPLAY, c.judge(&a, NOW_2026, 60, 2000));
-  EXPECT_EQ(Pq::AdvertClock::OK, c.judge(&a, NOW_2026, 60, 1000 + PQ_CLOCK_FORGET_MS + 1));
-}
-
-TEST(PqAdvertClock, OriginsAreApart) {
-  Pq::AdvertClock c;
-  mesh::Packet a = advert(0x20, NOW_2026);
-  c.record(&a, 1000);
-  mesh::Packet b = advert(0x40, NOW_2026 - 100);
-  EXPECT_EQ(Pq::AdvertClock::OK, c.judge(&b, NOW_2026, 60, 2000));
-}
-
-TEST(PqAdvertClock, TableIsBounded) {
-  Pq::AdvertClock c;
-  for (int i = 0; i < PQ_CLOCK_SLOTS + 10; i++) {
-    mesh::Packet a = advert((uint8_t)(i * 3), NOW_2026);
-    c.record(&a, 1000 + i);
-  }
-  EXPECT_EQ(PQ_CLOCK_SLOTS, c.count());
-}
-
 // ---- channel scope lists ---------------------------------------------------------------
 
 TEST(PqScope, ListMatching) {

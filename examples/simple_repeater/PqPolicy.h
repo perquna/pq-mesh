@@ -15,7 +15,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "AdvertTime.h"
+#include "AirMeter.h"
 #include "FilterStats.h"
+#include "ForgedHops.h"
+#include "PathLoop.h"
 
 #define PQ_PREFS_FILE          "/pq_prefs"
 
@@ -40,19 +44,15 @@
   #define PQ_SWEEP_SLOTS       8
   #define PQ_SWEEP_TARGETS     8
   #define PQ_DEAD_SLOTS        16
-  #define PQ_CLOCK_SLOTS       16
 #else
   #define PQ_SWEEP_SLOTS       32
   #define PQ_SWEEP_TARGETS     16
   #define PQ_DEAD_SLOTS        64
-  #define PQ_CLOCK_SLOTS       64
 #endif
 
 #define PQ_SWEEP_MAX_TARGETS   PQ_SWEEP_TARGETS
 #define PQ_MAX_MINUTES         1440
 #define PQ_DEAD_FORGET_MS      (24UL * 3600UL * 1000UL)   // a quiet flow starts over
-#define PQ_CLOCK_FORGET_MS     (72UL * 3600UL * 1000UL)
-#define PQ_CLOCK_VALID         1735689600UL               // 2025-01-01: older is an unset clock
 
 // One full-key rule: a key prefix, and 0 = block or N = one packet per N s.
 struct PqKeyRule {
@@ -99,6 +99,11 @@ struct PqPrefs {
   uint16_t lowbat_mv = 0;               // stricter filtering below this, 0 = off
   uint16_t lowbat_resume = 0;
   uint16_t tx_ma = 0;                   // TX current for the energy estimate, 0 = PQ_TX_MA
+  // pq3.3, appended in this order
+  uint8_t loop_check = false;           // drop floods whose path holds the same 2-/3-byte hop twice
+  uint8_t path_first = 0;               // `filter path` looks at the first hops only, 0 = all
+  AirPrefs air;                         // airtime per neighbour, 2 bytes
+  ForgedPrefs forged;                   // made-up hops, 387 bytes
 };
 
 // Counters, kept apart from FilterStat::Counters; reset with the others.
@@ -116,6 +121,10 @@ struct PqCounters {
   uint32_t dead_txt = 0;
   uint32_t unknown = 0;
   uint32_t lowbat = 0;
+  uint32_t loop = 0;
+  uint32_t forged = 0;
+  uint32_t air = 0;
+  uint32_t path_later = 0;  // relayed: a blocked repeater only passed it on
   uint32_t hash_pass = 0;   // known channels a hash-only rule let through
 };
 
@@ -206,13 +215,17 @@ namespace Pq {
   }
 
   // The rule a packet's full key matches, or -1.
+  // The rule with the longest matching prefix, so a narrow rule can make an
+  // exception to a broad one; -1 = none.
   inline int matchKeyRule(const PqKeyRule* rules, const mesh::Packet* p) {
     const uint8_t* key = fullKey(p);
     if (key == nullptr) return -1;
+    int best = -1;
     for (int i = 0; i < PQ_KEY_COUNT; i++) {
-      if (rules[i].len > 0 && memcmp(rules[i].prefix, key, rules[i].len) == 0) return i;
+      if (rules[i].len == 0 || memcmp(rules[i].prefix, key, rules[i].len) != 0) continue;
+      if (best < 0 || rules[i].len > rules[best].len) best = i;
     }
-    return -1;
+    return best;
   }
 
   // Block (secs 0), or one packet per `secs`. `last` is per-rule RAM state,
@@ -316,6 +329,8 @@ namespace Pq {
       uint32_t first;        // start of the counting window
     };
     Slot _s[PQ_DEAD_SLOTS];
+    Slot _before;          // the slot over() changed, as it was
+    int8_t _undo = -1;     // its index, -1 = nothing to put back
     bool _txt;
 
     bool requestIds(const mesh::Packet* p, uint8_t* src, uint8_t* dst) const {
@@ -340,7 +355,15 @@ namespace Pq {
 
   public:
     explicit DeadTargets(bool txt = false) : _txt(txt) { clear(); }
-    void clear() { memset(_s, 0, sizeof(_s)); }
+    void clear() { memset(_s, 0, sizeof(_s)); _undo = -1; }
+
+    // The filter calls undo() when a later rule drops a packet over() passed,
+    // so only relayed packets count as unanswered.
+    void forgetUndo() { _undo = -1; }
+    void undo() {
+      if (_undo >= 0) _s[_undo] = _before;
+      _undo = -1;
+    }
 
     int dead(uint8_t after) const {
       int n = 0;
@@ -364,6 +387,7 @@ namespace Pq {
       uint8_t src, dst;
       if (after == 0 || !requestIds(p, &src, &dst)) return false;
       Slot* s = find(src, dst);
+      if (s) _before = *s;
       if (s && (uint32_t)(now - s->last_req) > PQ_DEAD_FORGET_MS) {
         s->unanswered = 0;
         s->last_pass = 0;
@@ -375,6 +399,7 @@ namespace Pq {
           if (pick < 0 || (uint32_t)(now - _s[i].last_req) > (uint32_t)(now - _s[pick].last_req)) pick = i;
         }
         s = &_s[pick];
+        _before = *s;
         memset(s, 0, sizeof(*s));
         s->src = src;
         s->dst = dst;
@@ -391,6 +416,7 @@ namespace Pq {
         s->last_pass = now ? now : 1;
       }
       if (s->unanswered < 255) s->unanswered++;
+      _undo = (int8_t)(s - _s);
       return false;
     }
   };
@@ -415,78 +441,6 @@ namespace Pq {
   };
 
   // ---- advert clock (replays and future dates) ----------------------------------
-
-  // Per origin, the newest advert timestamp relayed. An advert whose timestamp
-  // is not newer is a replay; one dated more than `skew` past our clock is
-  // future-dated. Origins with an unset clock (before 2025) are never judged
-  // as replays, and our own unset clock disables the future check.
-  class AdvertClock {
-    struct Slot {
-      uint8_t key[6];
-      uint8_t used;
-      uint32_t ts;
-      uint32_t seen;
-    };
-    Slot _s[PQ_CLOCK_SLOTS];
-
-    Slot* find(const uint8_t* key) {
-      for (int i = 0; i < PQ_CLOCK_SLOTS; i++) {
-        if (_s[i].used && memcmp(_s[i].key, key, 6) == 0) return &_s[i];
-      }
-      return nullptr;
-    }
-
-  public:
-    enum { OK = 0, REPLAY = 1, FUTURE = 2 };
-
-    AdvertClock() { clear(); }
-    void clear() { memset(_s, 0, sizeof(_s)); }
-
-    static bool timestamp(const mesh::Packet* p, uint32_t* ts) {
-      if (p->getPayloadType() != PAYLOAD_TYPE_ADVERT || p->payload_len < PUB_KEY_SIZE + 4) return false;
-      memcpy(ts, &p->payload[PUB_KEY_SIZE], 4);
-      return true;
-    }
-
-    int judge(const mesh::Packet* p, uint32_t rtc_now, uint16_t skew_mins, uint32_t now) {
-      uint32_t ts;
-      if (!timestamp(p, &ts)) return OK;
-      if (rtc_now >= PQ_CLOCK_VALID && ts > rtc_now + (uint32_t)skew_mins * 60UL) return FUTURE;
-      Slot* s = find(&p->payload[0]);
-      if (s && (uint32_t)(now - s->seen) > PQ_CLOCK_FORGET_MS) {
-        s->used = 0;
-        s = nullptr;
-      }
-      if (s && ts >= PQ_CLOCK_VALID && s->ts >= PQ_CLOCK_VALID && ts <= s->ts) return REPLAY;
-      return OK;
-    }
-
-    // Records an advert that is really relayed.
-    void record(const mesh::Packet* p, uint32_t now) {
-      uint32_t ts;
-      if (!timestamp(p, &ts)) return;
-      Slot* s = find(&p->payload[0]);
-      if (s == nullptr) {
-        int pick = -1;
-        for (int i = 0; i < PQ_CLOCK_SLOTS; i++) {
-          if (!_s[i].used) { pick = i; break; }
-          if (pick < 0 || (uint32_t)(now - _s[i].seen) > (uint32_t)(now - _s[pick].seen)) pick = i;
-        }
-        s = &_s[pick];
-        memcpy(s->key, &p->payload[0], 6);
-        s->used = 1;
-        s->ts = 0;
-      }
-      if (ts > s->ts || ts < PQ_CLOCK_VALID) s->ts = ts;
-      s->seen = now;
-    }
-
-    int count() const {
-      int n = 0;
-      for (int i = 0; i < PQ_CLOCK_SLOTS; i++) n += _s[i].used ? 1 : 0;
-      return n;
-    }
-  };
 
   // ---- channel scope lists -------------------------------------------------------
 
@@ -602,7 +556,7 @@ namespace Pq {
     p.channel_only_on = p.channel_only_on ? 1 : 0;
     for (int i = 0; i < PQ_CHANNEL_ONLY; i++) p.channel_only[i][PQ_CHANNEL_NAME - 1] = '\0';
     p.advert_time = p.advert_time ? 1 : 0;
-    if (p.advert_skew_mins < 1 || p.advert_skew_mins > PQ_MAX_MINUTES) p.advert_skew_mins = 60;
+    if (p.advert_skew_mins < 1 || p.advert_skew_mins > ADVTIME_SKEW_MAX) p.advert_skew_mins = 60;
     for (int i = 0; i < PQ_CHANNEL_RULES; i++) p.channel_rule_hash[i] = p.channel_rule_hash[i] ? 1 : 0;
     p.dead_flood_only = p.dead_flood_only ? 1 : 0;
     if (p.txt_mins < 1 || p.txt_mins > PQ_MAX_MINUTES) p.txt_mins = 60;
@@ -613,5 +567,10 @@ namespace Pq {
       p.lowbat_resume = 0;
     }
     if (p.tx_ma > PQ_TX_MA_MAX) p.tx_ma = 0;
+    p.loop_check = p.loop_check ? 1 : 0;
+    if (p.path_first > FILTER_PATH_FIRST_MAX) p.path_first = 0;
+    p.air.gate = p.air.gate ? 1 : 0;
+    if (p.air.limit > AIR_LIMIT_MAX) p.air.limit = AIR_LIMIT_AUTO;
+    FilterForged::sanitize(p.forged);
   }
 }

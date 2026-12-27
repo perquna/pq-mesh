@@ -9,6 +9,26 @@
 #include <Adafruit_nRFCrypto.h>
 #endif
 
+// Power Management global variables
+static uint32_t reset_reason = 0;     // Reset/Startup reason
+static uint8_t shutdown_reason = 0;   // Shutdown reason
+
+// Early constructor - runs before SystemInit() clears the registers
+// Priority 101 ensures this runs before SystemInit (102) and before
+// any C++ static constructors (default 65535)
+static void __attribute__((constructor(101))) nrf52_early_reset_capture() {
+  reset_reason = NRF_POWER->RESETREAS;
+  shutdown_reason = NRF_POWER->GPREGRET2;
+}
+
+uint32_t NRF52Board::getResetReason() const {
+  return reset_reason;
+}
+
+uint8_t NRF52Board::getShutdownReason() const {
+  return shutdown_reason;
+}
+
 static BLEDfu bledfu;
 
 static void connect_callback(uint16_t conn_handle) {
@@ -38,7 +58,7 @@ void NRF52Board::startWatchdog(uint32_t timeout_secs) {
     feedWatchdog();
     return;
   }
-  NRF_WDT->CONFIG = (WDT_CONFIG_SLEEP_Pause << WDT_CONFIG_SLEEP_Pos) | (WDT_CONFIG_HALT_Pause << WDT_CONFIG_HALT_Pos);
+  NRF_WDT->CONFIG = (WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos) | (WDT_CONFIG_HALT_Pause << WDT_CONFIG_HALT_Pos);
   NRF_WDT->CRV = timeout_secs * 32768 - 1;
   NRF_WDT->RREN = WDT_RREN_RR0_Msk;
   NRF_WDT->TASKS_START = 1;
@@ -47,23 +67,8 @@ void NRF52Board::startWatchdog(uint32_t timeout_secs) {
 #ifdef NRF52_POWER_MANAGEMENT
 #include "nrf.h"
 
-// Power Management global variables
-uint32_t g_nrf52_reset_reason = 0;     // Reset/Startup reason
-uint8_t g_nrf52_shutdown_reason = 0;   // Shutdown reason
-
-// Early constructor - runs before SystemInit() clears the registers
-// Priority 101 ensures this runs before SystemInit (102) and before
-// any C++ static constructors (default 65535)
-static void __attribute__((constructor(101))) nrf52_early_reset_capture() {
-  g_nrf52_reset_reason = NRF_POWER->RESETREAS;
-  g_nrf52_shutdown_reason = NRF_POWER->GPREGRET2;
-}
-
 void NRF52Board::pwrmgtInit() {
   if (pwrmgt_initialised) return;
-  // Copy early-captured register values
-  reset_reason = g_nrf52_reset_reason;
-  shutdown_reason = g_nrf52_shutdown_reason;
   boot_voltage_mv = 0;  // Will be set by checkBootVoltage()
 
   // Clear registers for next boot

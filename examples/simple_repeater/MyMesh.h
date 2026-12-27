@@ -103,8 +103,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks
 #endif
 {
   FILESYSTEM* _fs;
-  uint32_t last_millis;
-  uint64_t uptime_millis;
+  MonotonicMillis uptime;
   unsigned long next_local_advert, next_flood_advert;
   bool _logging;
   NodePrefs _prefs;
@@ -138,7 +137,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks
   unsigned long next_lowbat_check;    // PQ-mesh low-battery filtering: next battery reading
   void applyPowerProfile(char* reply);   // PQ-mesh: the node settings of the recommended profile
 
-  uint32_t getUptimeSecs() const { return (uint32_t)(uptime_millis / 1000); }
+  uint32_t getUptimeSecs() const { return (uint32_t)(uptime.getMillis() / 1000); }
   // set/get bat.gate[.cut|.resume|.status]; false when `command` is not one of them
   bool handleBatGateCommand(const char* command, char* reply);
   void formatBatGateStatus(char* reply);
@@ -313,6 +312,7 @@ public:
 
   void saveIdentity(const mesh::LocalIdentity& new_id) override;
   void clearStats() override;
+  void onRxGainChanged() override { requestNoiseFloorRestart(); }
 
   void handleCommand(uint32_t sender_timestamp, char* command, char* reply);
   void loop();

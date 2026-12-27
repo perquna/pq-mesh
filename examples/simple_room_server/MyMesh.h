@@ -91,8 +91,7 @@ struct PostInfo {
 
 class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   FILESYSTEM* _fs;
-  uint32_t last_millis;
-  uint64_t uptime_millis;
+  MonotonicMillis uptime;
   unsigned long next_local_advert, next_flood_advert;
   bool _logging;
   bool region_load_active;
@@ -235,6 +234,7 @@ public:
 
   void saveIdentity(const mesh::LocalIdentity& new_id) override;
   void clearStats() override;
+  void onRxGainChanged() override { requestNoiseFloorRestart(); }
   void handleCommand(uint32_t sender_timestamp, char* command, char* reply);
   void loop();
 };

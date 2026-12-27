@@ -59,11 +59,15 @@ packets are exempt (from the per-flow limiter only partly, see `filter flow acl`
   - `filter flow unknown [<burst> <secs>|off]` (own flow budget for channels without a key here)
   - `filter lowbat [<mV> <resume mV>|off]` (stricter filtering on a low battery)
   - `filter power [<mA>|off]` (transmit current for `filter stats power`)
+  - `filter air [gate <on|off>|limit <1-100|auto>|clear]` (airtime per neighbour over the past hour; the gate stops relaying channel traffic and adverts of a neighbour at the limit)
+  - `filter loop [on|off]` (drop floods whose path holds the same repeater twice)
+  - `filter path first [<1-3>|off]` (match the path block list against the first hops only)
+  - `filter forged [list|clear|add <hash,...>|remove <hash,...>|run <2-8>]` (drop channel spam with made-up hops)
   - `filter discover [<max> <secs>|off]` (limit this repeater's discovery replies)
   - `filter channel scope [[hash] <channel> <regions|*|scoped|none>|[hash] <channel> off]` (relay a channel only in these regions)
   - `filter channel only [<channel,...>|off]` (allowlist: only these channels are relayed)
   - `filter advert time [on|off|<skew minutes>]` (drop replayed and future-dated adverts)
-- `filter stats <topic>` where topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq|power`
+- `filter stats <topic>` where topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq|power|loop|forged|air gate`
   (`air` = estimated airtime saved)
 
 ### Packet types

@@ -363,6 +363,15 @@ TEST(TxBudget, StartsFullAndRefillsAtTheDutyCycle) {
   EXPECT_EQ(100000ul, b.last_update);
 }
 
+// Called every few ms the bucket must still refill at the full duty cycle.
+TEST(TxBudget, FrequentRefillsLoseNothing) {
+  TxBudget b;
+  b.reset(0, 3600000, 0.1f);
+  b.spend(360000);
+  for (unsigned long now = 0; now <= 100000; now += 19) b.refill(now, 3600000, 0.1f);
+  EXPECT_NEAR(10000.0, (double)b.budget_ms, 20.0);
+}
+
 TEST(TxBudget, NeverExceedsTheMaximumOrGoesNegative) {
   TxBudget b;
   b.reset(0, 3600000, 0.1f);
