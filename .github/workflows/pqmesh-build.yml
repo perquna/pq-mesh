@@ -75,6 +75,7 @@ jobs:
           - Heltec_t096_repeater
           - Heltec_v3_repeater
           - heltec_v4_repeater
+          - LilyGo_TBeam_1W_repeater
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-build-environment
