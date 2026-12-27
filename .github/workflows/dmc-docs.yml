@@ -27,8 +27,8 @@ jobs:
           path: site-dmc
   deploy:
     needs: build
-    # forks without GitHub Pages turned on build the site but skip publishing it
-    if: github.repository == 'Dutch-MeshCore/MeshCore' || vars.DMC_DOCS_PAGES == 'true'
+    # DMC's repository only: PQ-mesh publishes its own site (pqmesh-site.yml)
+    if: github.repository == 'Dutch-MeshCore/MeshCore'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

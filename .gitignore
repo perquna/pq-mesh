@@ -20,3 +20,4 @@ platformio.local.ini
 
 # DMC docs site build output
 /site-dmc/
+/site-pqmesh/

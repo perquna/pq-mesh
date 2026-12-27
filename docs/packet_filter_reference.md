@@ -949,10 +949,10 @@ off
 ## Made-Up Hops
 
 A sender writes the start of its own path, so spam can carry hops it never took.
-One known generator puts 3 to 6
-made-up hops in front, all from one fixed list of real repeater hashes. One such
-hop says nothing; several in a row do. `filter forged` drops a channel flood (GRP_TXT or
-GRP_DATA) when the **first 3 hops are all on your list**, in any order:
+One known generator puts 3 to 6 made-up hops in front, all from one fixed list
+of real repeater hashes. One such hop says nothing; several in a row do. `filter
+forged` drops a channel flood (GRP_TXT or GRP_DATA) when the **first 3 hops are
+all on your list**, in any order:
 
 ```text
 filter forged add 011e,01c8,0490
@@ -1137,10 +1137,7 @@ or none. A sender that wants to can make its traffic look as if it entered
 somewhere else, so this is a way to cut down a nuisance, not a guarantee.
 
 `filter stats path` gets a second line with how many packets were relayed
-because the blocked prefix was only further along their path. The eight extra
-prefixes (9 to 16) add 41 bytes to `/filter_prefs`; with the list's working
-copy and per-prefix counters, the setting and the larger list take about
-160 bytes of RAM, the same on every platform (ESP32, nRF52, STM32).
+because the blocked prefix was only further along their path.
 
 ---
 

@@ -1,0 +1,55 @@
+# Publishes the PQ-mesh site to https://perquna.github.io/pq-mesh/.
+# Needs GitHub Pages with "GitHub Actions" as its source, and dmc-dev allowed in
+# the github-pages environment. DMC's own docs site has its own workflow, which
+# publishes on DMC's repository only.
+name: PQ-mesh site
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [dmc-dev, 'pqmesh/**']
+    paths:
+      - 'pqmesh-docs/**'
+      - 'docs/pqmesh_*.md'
+      - 'docs/packet_filter_reference.md'
+      - 'docs/cli_commands.md'
+      - 'PQMESH_CHANGELOG.md'
+      - 'mkdocs.pqmesh.yml'
+      - 'scripts/pqmesh_site_hook.py'
+      - 'requirements-docs.txt'
+      - '.github/workflows/pqmesh-site.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pqmesh-site-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-docs.txt
+      - run: python -m mkdocs build -f mkdocs.pqmesh.yml --strict
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site-pqmesh
+
+  deploy:
+    needs: build
+    if: github.repository == 'perquna/pq-mesh' && github.ref == 'refs/heads/dmc-dev'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
