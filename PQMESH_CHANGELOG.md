@@ -13,6 +13,66 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Each entry
 says what changed for someone running the repeater, which commands are new,
 and whether anything existing behaves differently.
 
+## [pq3.3] - 2026-12-27
+
+Base: DMC `dmc-dev` at 0ecf6d4c, plus the DMC and MeshCore fixes listed below.
+Unit tests only so far: run it for a few days on a repeater you can reach
+before you put it on one you cannot.
+
+**On pq3 to pq3.2 with an nRF52 board** (RAK 3401/4631, Xiao nRF52, SenseCAP
+Solar, Heltec T096), do not run `filter reset` or `filter profile apply`: they
+can overflow the stack and restart or hang the node. Upgrade first.
+
+**Upgrading keeps your settings**, and every new check starts off. To add only
+what is new in the profile:
+
+```text
+filter loop on
+filter hops unscoped 05 8
+filter advert time 4320
+```
+
+### Added
+- **Loop check:** `filter loop on` drops floods whose path holds the same
+  repeater twice.
+- **Airtime per neighbour:** `filter air` lists who used how much of the past
+  hour. `filter air gate on` stops relaying channel traffic and adverts from a
+  neighbour over the limit. Off, also in the profile.
+- **Path block on the first hops only:** `filter path first <1-3>`. Blocks what
+  entered the mesh at a repeater, not what it passes on for others.
+- **Made-up hops:** `filter forged` drops channel spam that starts with a run of
+  repeater IDs from your list. Empty by default.
+- `filter help pq` lists the PQ-mesh commands; `filter stats loop`, `filter
+  stats forged`, `filter stats air gate`.
+- **Board:** LilyGo T-Beam 1W.
+
+### Changed
+- **Recommended profile:** also the loop check, unscoped channel messages at
+  most 8 hops, and an advert skew of 3 days (was 60 minutes). nRF52 repeaters
+  on older firmware run 28 hours ahead for every 48 days of uptime; their
+  adverts were dropped as future-dated.
+- **Key rules:** the longest matching key prefix wins, so a narrow rule can make
+  an exception to a broad one.
+- A packet that a later rule drops no longer uses up a key rule's throttle or
+  counts as an unanswered request or message.
+- The advert time check remembers 256 origins on every board, and the skew may
+  be up to 10080 minutes.
+
+### Fixed
+- `filter reset` and `filter profile apply` overflowing the stack on nRF52.
+- nRF52 clock and uptime jumping 28 hours ahead every 48.5 days. With `filter
+  age 60` that made the repeater drop every channel message it can read.
+- The nRF52 watchdog did not count while the processor slept, so it missed some
+  hangs. It now restarts a hung node within 30 seconds.
+- SX1262 receiver lockup after strong signals, on every board (RAK 3401, Heltec
+  V4 and T096 already had the fix).
+- Bounds checks on received packets and in the command line; a path count that
+  wrapped at 64 hops; packets lost from the pool when a send was refused; the
+  airtime budget refilling slightly too slowly.
+
+### Going back to pq3.2
+Works: the older version ignores the new settings.
+
 ## [pq3.2] - 2026-12-26
 
 Base: DMC `dmc-dev` at 0ecf6d4c, as pq3. Tested with unit tests only so far;

@@ -62,11 +62,15 @@ ACL-contactpakketten zijn uitgezonderd (van de per-flow-limiter maar deels, zie 
   - `filter flow unknown [<burst> <secs>|off]` (eigen flowbudget voor kanalen zonder sleutel hier)
   - `filter lowbat [<mV> <hervat-mV>|off]` (strenger filteren bij een lage accu)
   - `filter power [<mA>|off]` (zendstroom voor `filter stats power`)
+  - `filter air [gate <on|off>|limit <1-100|auto>|clear]` (zendtijd per buur in het afgelopen uur; de gate stopt het doorsturen van kanaalverkeer en adverts van een buur op de limiet)
+  - `filter loop [on|off]` (dropt floods met twee keer dezelfde repeater in het pad)
+  - `filter path first [<1-3>|off]` (vergelijkt de padblokkades alleen met de eerste hops)
+  - `filter forged [list|clear|add <hash,...>|remove <hash,...>|run <2-8>]` (dropt kanaalspam met verzonnen hops)
   - `filter discover [<max> <secs>|off]` (beperkt de discovery-antwoorden van deze repeater)
   - `filter channel scope [[hash] <kanaal> <regio's|*|scoped|none>|[hash] <kanaal> off]` (kanaal alleen in deze regio's doorsturen)
   - `filter channel only [<kanaal,...>|off]` (allowlist: alleen deze kanalen worden doorgestuurd)
   - `filter advert time [on|off|<skew minuten>]` (herhaalde en toekomstig gedateerde adverts droppen)
-- `filter stats <topic>` met topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq|power`
+- `filter stats <topic>` met topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq|power|loop|forged|air gate`
   (`air` = geschatte bespaarde zendtijd)
 
 ### Pakkettypes

@@ -62,11 +62,15 @@ ACL-Kontaktpakete sind ausgenommen (vom Per-Flow-Limiter nur teilweise, siehe `f
   - `filter flow unknown [<burst> <secs>|off]` (eigenes Flow-Budget für Kanäle ohne Schlüssel hier)
   - `filter lowbat [<mV> <Wiederaufnahme-mV>|off]` (strengeres Filtern bei schwachem Akku)
   - `filter power [<mA>|off]` (Sendestrom für `filter stats power`)
+  - `filter air [gate <on|off>|limit <1-100|auto>|clear]` (Sendezeit pro Nachbar in der letzten Stunde; das Gate leitet Kanalverkehr und Adverts eines Nachbarn am Limit nicht mehr weiter)
+  - `filter loop [on|off]` (verwirft Floods, deren Pfad denselben Repeater zweimal enthält)
+  - `filter path first [<1-3>|off]` (vergleicht die Pfadsperren nur mit den ersten Hops)
+  - `filter forged [list|clear|add <hash,...>|remove <hash,...>|run <2-8>]` (verwirft Kanal-Spam mit erfundenen Hops)
   - `filter discover [<max> <secs>|off]` (begrenzt die Discovery-Antworten dieses Repeaters)
   - `filter channel scope [[hash] <Kanal> <Regionen|*|scoped|none>|[hash] <Kanal> off]` (Kanal nur in diesen Regionen weiterleiten)
   - `filter channel only [<Kanal,...>|off]` (Allowlist: nur diese Kanäle werden weitergeleitet)
   - `filter advert time [on|off|<Skew Minuten>]` (wiederholte und in die Zukunft datierte Adverts verwerfen)
-- `filter stats <topic>` mit topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq|power`
+- `filter stats <topic>` mit topic = `hops|rate|hash|channel|malformed|top|advert|path|air|sender|text|allow|age|snr|flow|key|pq|power|loop|forged|air gate`
   (`air` = geschätzte eingesparte Sendezeit)
 
 ### Pakettypen

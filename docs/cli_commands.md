@@ -477,6 +477,12 @@ All off by default; they act only while `filter on`, count without dropping in d
 - `filter flow unknown` / `filter flow unknown <burst> <secs>` / `filter flow unknown off` — own flow budget for channels without a key here
 - `filter lowbat` / `filter lowbat <mV> <resume mV>` / `filter lowbat off` — stricter filtering on a low battery
 - `filter power` / `filter power <mA>` / `filter power off` — transmit current for `filter stats power`
+- `filter air` — the neighbours heard in the past hour and their airtime, busiest first; `filter air clear`; `filter stats air gate`
+- `filter air gate <on|off>` / `filter air limit <1-100|auto>` — stop relaying channel traffic and adverts from a neighbour at the limit
+- `filter loop` / `filter loop <on|off>` — floods whose path holds the same repeater twice; `filter stats loop`
+- `filter path first` / `filter path first <1-3|off>` — match the path block list against the first hops only
+- `filter forged list [from]` / `filter forged add <hash,...>` / `filter forged remove <hash,...>` / `filter forged clear` / `filter forged run <2-8>` — channel spam with made-up hops; `filter stats forged`
+- `filter help pq` — the PQ-mesh commands
 - `filter discover` / `filter discover <max> <secs>` / `filter discover off` — this repeater's discovery replies
 - `filter channel scope` / `filter channel scope [hash] <channel> <regions>` / `filter channel scope [hash] <channel> off`
 - `filter channel only` / `filter channel only <channel,...>` / `filter channel only off` — channel allowlist
@@ -491,7 +497,8 @@ All off by default; they act only while `filter on`, count without dropping in d
 - `channel`: `Public`, `#name`, or a watch-list label; `regions`: comma list of region names, `*` for unscoped, `scoped` for any region, or `none`; with `hash` the channel may be two hex digits
 - `messages`: `0`–`255`; `probe`: `1`–`1440` minutes, default 30; `burst`: `0`–`255`; `secs` (unknown): `1`–`3600`
 - `mV`: `2000` or more, `resume mV` above it, at most `30000`; `mA`: `1`–`2000`, default 120
-- `skew minutes`: `1`–`1440`, default 60
+- `skew minutes`: `1`–`10080`, default 60
+- `limit`: percent of an hour, or `auto` for the legal duty cycle of the frequency; `hash`: 4 or 6 hex digits, comma separated without spaces, up to 128
 
 **Defaults:** every policy off; sweep window 60 min, dead window 60 min, discover window 60 s, advert skew 60 min.
 
@@ -509,7 +516,7 @@ filter stats pq
 > PQ drops: unscoped 4, key 12, dead 2
 ```
 
-**Note:** Full-key rules, the login budget and dead targets are checked first, for flood and direct packets alike; a key rule beats the access list, while the login budget and dead targets spare saved access-list contacts. Unscoped hop limits, the multipart check, channel scope rules, the allowlist and the advert time check apply to floods only. Dead targets count replies (RESPONSE, PATH, TXT_MSG) only when they pass through this repeater. See `packet_filter_reference.md`, section PQ-mesh Policies.
+**Note:** Full-key rules, the login budget and dead targets are checked first, for flood and direct packets alike; the longest matching key rule wins and beats the access list, while the login budget and dead targets spare saved access-list contacts. Unscoped hop limits, the multipart check, channel scope rules, the allowlist and the advert time check apply to floods only. Dead targets count replies (RESPONSE, PATH, TXT_MSG) only when they pass through this repeater. See `packet_filter_reference.md`, section PQ-mesh Policies.
 
 ---
 

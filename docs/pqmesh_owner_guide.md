@@ -16,7 +16,7 @@ Check the version:
 
 ```text
 ver
-> v1.19.0-pq3.2-dutchmeshcore.nl-…
+> v1.19.0-pq3.3-dutchmeshcore.nl-…
 ```
 
 ## 2. That's it: the recommended profile is on
@@ -32,12 +32,14 @@ recommended profile switches on by itself:
 | Scoped requests, logins and their replies | up to 12 hops | Requests with a region reach further |
 | Per-flow limits | on, also for routed traffic | One sender can't flood one target |
 | Unscoped adverts | at most 3 hops | Adverts without a region stay in the area |
+| Unscoped channel messages | at most 8 hops | Channel chat without a region stays in the wider area |
+| Loop check | on | Messages going round in circles are stopped |
 | Login sweeps | at most 10 different nodes per hour per key | Bots that log in to every repeater are slowed down |
 | Unanswered requests | after 6 floods, 1 per hour | Bots polling a node that never replies are held back |
 | Unanswered direct messages | after 10 floods in an hour, 1 per 30 min | Messages to a contact that is gone stop flooding the mesh |
 | Discovery replies | at most 4 per 2 minutes | Discovery scripts get no storm of answers |
 | Advert window | 40 h per node | Bootlooping or chatty nodes can't flood adverts |
-| Advert time check | on | Replayed and future-dated adverts are dropped |
+| Advert time check | on | Replayed adverts, and adverts dated over 3 days ahead, are dropped |
 | Malformed group text, old messages | dropped (older than 60 min) | Broken and replayed messages stop here |
 | Multipart check | on | Wrapped packets follow the same hop limits |
 | Power saving | on | The processor sleeps between packets; nothing is missed, the radio keeps listening |
@@ -57,7 +59,8 @@ filter profile apply
 ```
 
 This replaces every filter setting, including your lists of blocked channels
-and watched channels.
+and watched channels. On pq3, pq3.1 and pq3.2 it can hang an nRF52 board (RAK,
+Xiao nRF52, SenseCAP, T096): upgrade to pq3.3 first.
 
 Power saving and the GPS setting are only switched on by themselves on a node
 that had **no settings at all**. Coming from another MeshCore firmware, run
@@ -72,7 +75,13 @@ over the radio always works.
 `gps setloc`.
 
 **Small battery or little sun?** Let the repeater hold back on a low battery:
-`filter lowbat 3600 3750` (for one Li-ion cell).
+`filter lowbat 3600 3750` (for one Li-ion cell; `filter lowbat 7200 7500` for
+the two cells of a T-Beam 1W).
+
+**LilyGo T-Beam 1W:** its amplifier adds about 10 dB to the value of `set tx`.
+With the default of 22 it sends around 32 dBm, more than most of Europe allows.
+Set a value that fits your rules and antenna first, and never transmit without
+an antenna.
 
 ## 3. Recommended: put yourself on the access list
 
@@ -108,6 +117,7 @@ filter reset
 
 ## More
 
+* What each function does and when to use it: `docs/pqmesh_manual.md`.
 * Every filter command: `docs/packet_filter_reference.md`.
 * Command reference: `docs/cli_commands.md`.
 * What changed per version: `PQMESH_CHANGELOG.md`.
