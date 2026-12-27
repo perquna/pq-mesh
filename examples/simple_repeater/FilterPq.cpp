@@ -5,22 +5,28 @@
 
 #include "Filter.h"
 
+#include <helpers/DutyCycleLimits.h>
+
 #include <climits>
 
 static const char PQ_KEY_HELP[] =
     "> filter key [ list | clear | add <hex 8-64> [secs 0-65535] | remove <hex> ]";
 static const char PQ_CHANNEL_SCOPE_HELP[] =
     "> filter channel scope [ [hash] <channel> <region,...|*|scoped|none> | [hash] <channel> off ]";
+static const char PQ_HELP[] =
+    "> filter [profile|air|loop|forged|path first|hops unscoped|key|channel scope|channel only|flow unknown|advert time|"
+    "discover|lowbat|power|stats pq]";
 static const char PQ_CHANNEL_ONLY_HELP[] =
     "> filter channel only [ <channel,...> | off ]";
 static const char PQ_CHANNEL_UNKNOWN[] =
     "> Filter: error channel is Public, #name or a watch label";
 
 static const char PQ_PROFILE_TEXT[] =
-    "> Profile: hops 00/01/07/08 12,06 0; unscoped 00/07 2,04 3; flow+direct,sweep 10/60,dead 6/60,"
-    "txt 10/60/30; discover 4/120; advert 40h+time; malformed; age 60";
+    "> Profile: hops 00/01/07/08 12,06 0; unscoped 00/07 2,04 3,05 8; flow+direct,sweep 10/60,dead 6/60,"
+    "txt 10/60/30; disc 4/120; adv 40h+time; loop; malf; age 60";
 
 static_assert(sizeof(PQ_PROFILE_TEXT) <= FILTER_REPLY_SIZE, "profile text no longer fits the reply buffer");
+static_assert(sizeof(PQ_HELP) <= FILTER_REPLY_SIZE, "PQ help no longer fits the reply buffer");
 static_assert(sizeof(PQ_KEY_HELP) <= FILTER_REPLY_SIZE, "key help no longer fits the reply buffer");
 static_assert(sizeof(PQ_CHANNEL_SCOPE_HELP) <= FILTER_REPLY_SIZE, "scope help no longer fits the reply buffer");
 
@@ -40,13 +46,21 @@ bool Filter::pqTrusted(const mesh::Packet* packet) {
 // Ahead of every other check, for flood and direct alike: full-key rules (they
 // beat the access list), the cross-target login budget and dead targets.
 bool Filter::pqEarly(const mesh::Packet* packet) {
+  _key_undo = -1;
+  _dead.forgetUndo();
+  _dead_txt.forgetUndo();
   _dead.observe(packet);   // a reply clears its flow, whatever happens to it next
   _dead_txt.observe(packet);
 
   int k = Pq::matchKeyRule(_pq.keys, packet);
-  if (k >= 0 && !Pq::keyAllows(_pq.keys[k], &_key_last[k], millis())) {
-    Pq::bump(_pqc.key[k]);
-    return true;
+  if (k >= 0) {
+    uint32_t last = _key_last[k];
+    if (!Pq::keyAllows(_pq.keys[k], &_key_last[k], millis())) {
+      Pq::bump(_pqc.key[k]);
+      return true;
+    }
+    _key_undo = (int8_t)k;
+    _key_undo_last = last;
   }
 
   uint8_t type = packet->getPayloadType();
@@ -173,13 +187,12 @@ bool Filter::pqFlood(const mesh::Packet* packet, uint8_t type) {
   }
 
   if (type == PAYLOAD_TYPE_ADVERT && _pq.advert_time) {
-    int v = _aclock.judge(packet, _rtc->getCurrentTime(), _pq.advert_skew_mins, millis());
-    if (v == Pq::AdvertClock::REPLAY) {
-      Pq::bump(_pqc.advert_replay);
-      return true;
-    }
-    if (v == Pq::AdvertClock::FUTURE) {
-      Pq::bump(_pqc.advert_future);
+    if (packet->payload_len < PUB_KEY_SIZE + 4) return false;
+    uint32_t ts;
+    memcpy(&ts, &packet->payload[PUB_KEY_SIZE], 4);   // pub_key, then the timestamp
+    AdvertTimeVerdict v = _advtime.check(packet->payload, ts, _rtc->getCurrentTime(), _pq.advert_skew_mins);
+    if (v != ADVTIME_PASS) {
+      Pq::bump(v == ADVTIME_REPLAY ? _pqc.advert_replay : _pqc.advert_future);
       return true;
     }
   }
@@ -188,7 +201,10 @@ bool Filter::pqFlood(const mesh::Packet* packet, uint8_t type) {
 
 // An advert that passed every check: its timestamp becomes the one to beat.
 void Filter::pqRelayed(const mesh::Packet* packet, uint8_t type) {
-  if (type == PAYLOAD_TYPE_ADVERT && _pq.advert_time) _aclock.record(packet, millis());
+  if (type != PAYLOAD_TYPE_ADVERT || !_pq.advert_time || packet->payload_len < PUB_KEY_SIZE + 4) return;
+  uint32_t ts;
+  memcpy(&ts, &packet->payload[PUB_KEY_SIZE], 4);
+  _advtime.record(packet->payload, ts, _rtc->getCurrentTime(), _pq.advert_skew_mins);
 }
 
 // One battery reading. Hysteresis and debounce are the battery gate's.
@@ -282,14 +298,22 @@ void Filter::applyProfile() {
   _pq.discover_max = 4;
   _pq.discover_secs = 120;
   _pq.advert_time = true;
+  // nRF52 nodes on firmware without the millis() wrap fix run 28 h ahead for
+  // every 48 days of uptime: three days keeps their adverts.
+  _pq.advert_skew_mins = 4320;
+
+  _pq.hops_unscoped[PAYLOAD_TYPE_GRP_TXT] = 8;
+  _pq.loop_check = true;
   _profile_applied = true;
 }
 
 // ---- prefs ------------------------------------------------------------------------
 
 void Filter::resetPq() {
-  _pq = PqPrefs();
-  _pqc = PqCounters();
+  // in place, as resetPrefs(): no 1.3 KB temporary on the nRF52's 4 KB stack
+  static_assert(std::is_trivially_destructible<PqPrefs>::value, "resetPq() skips the destructor");
+  new (&_pq) PqPrefs();
+  new (&_pqc) PqCounters();
   _sweep.clear();
   _dead.clear();
   _dead_txt.clear();
@@ -297,13 +321,13 @@ void Filter::resetPq() {
   initUnknown();
   _low.reset(_uptime);
   _low.clearStats();
-  _aclock.clear();
+  _advtime.clear();
   memset(_key_last, 0, sizeof(_key_last));
   resolvePqChannels();
 }
 
 void Filter::loadPq(FILESYSTEM* fs) {
-  _pq = PqPrefs();
+  new (&_pq) PqPrefs();   // in place; a shorter file from older firmware leaves the rest at the defaults
   if (fs != nullptr && fs->exists(PQ_PREFS_FILE)) {
 #if defined(RP2040_PLATFORM)
     File file = fs->open(PQ_PREFS_FILE, "r");
@@ -311,14 +335,8 @@ void Filter::loadPq(FILESYSTEM* fs) {
     File file = fs->open(PQ_PREFS_FILE);
 #endif
     if (file) {
-      size_t got = file.read(reinterpret_cast<uint8_t*>(&_pq), sizeof(_pq));
+      file.read(reinterpret_cast<uint8_t*>(&_pq), sizeof(_pq));
       file.close();
-      // a file from older firmware is shorter: what it did not cover keeps
-      // the defaults
-      if (got < sizeof(_pq)) {
-        PqPrefs def;
-        memcpy(reinterpret_cast<uint8_t*>(&_pq) + got, reinterpret_cast<const uint8_t*>(&def) + got, sizeof(_pq) - got);
-      }
     }
   }
   Pq::sanitize(_pq);
@@ -408,6 +426,7 @@ void Filter::formatPqStats(char* reply) const {
   const struct { const char* name; uint32_t n; } list[] = {
     { "unscoped", unscoped }, { "multipart", _pqc.multipart }, { "key", keys }, { "sweep", _pqc.sweep },
     { "dead", _pqc.dead }, { "dead txt", _pqc.dead_txt }, { "unknown", _pqc.unknown }, { "lowbat", _pqc.lowbat },
+    { "loop", _pqc.loop }, { "forged", _pqc.forged }, { "air", _pqc.air },
     { "discover", _pqc.discover }, { "scope", _pqc.channel_scope }, { "only", _pqc.channel_only },
     { "replay", _pqc.advert_replay }, { "future", _pqc.advert_future },
   };
@@ -541,6 +560,241 @@ void Filter::handleScopeCommand(FILESYSTEM* fs, const char** parts, int n, char*
   strcpy(reply, "> Filter: OK");
 }
 
+// A later rule dropped the packet: put back what it used up in pqEarly().
+void Filter::pqUndo() {
+  if (_key_undo >= 0) _key_last[_key_undo] = _key_undo_last;
+  _key_undo = -1;
+  _dead.undo();
+  _dead_txt.undo();
+}
+
+// ---- path checks: loops, made-up hops, airtime per neighbour (from DMC) -------------
+
+// Floods only, ahead of the path block list, hop limits and rate limits, so
+// such a packet uses up nobody else's budget.
+bool Filter::pqGate(const mesh::Packet* packet, uint8_t type) {
+  uint8_t size = packet->getPathHashSize(), count = packet->getPathHashCount();
+  if (_pq.loop_check && FilterLoop::hasRepeat(packet->path, size, count)) {
+    Pq::bump(_pqc.loop);
+    return true;
+  }
+  if (_pq.path_first > 0 &&
+      FilterPath::matchesLater(packet->path, size, count, _pq.path_first, _prefs.path_block, FILTER_PATH_COUNT)) {
+    Pq::bump(_pqc.path_later);
+  }
+  // channel traffic only: other types over a real route of listed repeaters pass
+  if ((type == PAYLOAD_TYPE_GRP_TXT || type == PAYLOAD_TYPE_GRP_DATA) &&
+      FilterForged::matches(_pq.forged, packet->path, size, count)) {
+    Pq::bump(_pqc.forged);
+    return true;
+  }
+  if (airGateDrops(packet, type)) {
+    Pq::bump(_pqc.air);
+    return true;
+  }
+  return false;
+}
+
+// A tenth of a percent of an hour, the unit of airLimit().
+static const uint32_t AIR_TENTH_MS = AIR_HOUR_MS / 1000;
+
+void Filter::recordHeard(const mesh::Packet* packet, uint32_t airtime_ms) {
+  uint16_t id;
+  uint8_t size = packet->getPathHashSize(), count = packet->getPathHashCount();
+  if (!packet->isRouteFlood() || !AirMeter::lastHop(packet->path, size, count, &id)) return;
+  // Channel spam heard from the spammer itself: every hop is made up, so the
+  // last one names a repeater that sent nothing.
+  uint8_t type = packet->getPayloadType();
+  if ((type == PAYLOAD_TYPE_GRP_TXT || type == PAYLOAD_TYPE_GRP_DATA) && count >= _pq.forged.run) {
+    uint8_t h = 0;
+    while (h < count && FilterForged::find(_pq.forged, packet->path + (size_t)h * size, size) >= 0) h++;
+    if (h == count) return;
+  }
+  _air.record(id, airtime_ms, millis());
+}
+
+uint32_t Filter::airLimit() const {
+  if (_pq.air.limit != AIR_LIMIT_AUTO) return _pq.air.limit * 10u;
+  float legal = _freq != nullptr ? getMaxDutyCyclePercent(*_freq) : DUTY_CYCLE_UNLIMITED;
+  return legal >= DUTY_CYCLE_UNLIMITED ? 0 : (uint32_t)(legal * 10.0f + 0.5f);
+}
+
+// "10%", "0.1%" or "none"
+void Filter::formatAirLimit(char* out, size_t cap) const {
+  uint32_t limit = airLimit();
+  if (limit == 0) snprintf(out, cap, "none");
+  else if (limit % 10 == 0) snprintf(out, cap, "%lu%%", (unsigned long)(limit / 10));
+  else snprintf(out, cap, "%lu.%lu%%", (unsigned long)(limit / 10), (unsigned long)(limit % 10));
+}
+
+// Channel traffic and adverts only: messages, logins and their replies still
+// pass, so nobody is locked out of a repeater behind a busy neighbour. So do
+// the channels of an active allowlist.
+bool Filter::airGateDrops(const mesh::Packet* packet, uint8_t type) {
+  uint32_t limit = _pq.air.gate ? airLimit() : 0;
+  if (limit == 0) return false;
+  bool group = type == PAYLOAD_TYPE_GRP_TXT || type == PAYLOAD_TYPE_GRP_DATA;
+  if (!group && type != PAYLOAD_TYPE_ADVERT) return false;
+  uint16_t id;
+  if (!AirMeter::lastHop(packet->path, packet->getPathHashSize(), packet->getPathHashCount(), &id)) return false;
+  if (_air.usedMs(id, millis()) < limit * AIR_TENTH_MS) return false;
+  if (group && _pq.channel_only_on && packet->payload_len > PATH_HASH_SIZE + CIPHER_MAC_SIZE) {
+    for (int i = 0; i < PQ_CHANNEL_ONLY; i++) {
+      if (pqChannelIs(packet, _pq_only_ch[i], _pq_only_ok[i])) return false;
+    }
+  }
+  return true;
+}
+
+// "> Air: limit 10%, gate off", then the neighbours, busiest first, as many as fit.
+void Filter::formatAir(char* reply) {
+  char item[48];
+  formatAirLimit(item, sizeof(item));
+  size_t len = snprintf(reply, FILTER_REPLY_SIZE, "> Air: limit %s, gate %s\n", item, _pq.air.gate ? "on" : "off");
+  uint32_t limit = airLimit(), used, now = millis();
+  uint16_t id;
+  int rank = 0;
+  for (; _air.top(rank, now, &id, &used); rank++) {
+    uint32_t tenths = used / AIR_TENTH_MS;
+    int n = snprintf(item, sizeof(item), "%s%04X %lu.%lu%%%s", rank > 0 ? ", " : "", (unsigned)id,
+                     (unsigned long)(tenths / 10), (unsigned long)(tenths % 10),
+                     limit > 0 && used >= limit * AIR_TENTH_MS ? " over" : "");
+    if (len + n >= FILTER_REPLY_SIZE) break;
+    memcpy(reply + len, item, n + 1);
+    len += n;
+  }
+  if (rank == 0) strcpy(reply + len, "no neighbours heard");
+}
+
+// "> Air gate: on, limit 10%, dropped 17, over limit 2: A1B2, C3D4"
+void Filter::formatAirGateStats(char* reply) {
+  uint32_t limit = airLimit(), used, now = millis();
+  uint16_t id;
+  int over = 0;
+  while (limit > 0 && _air.top(over, now, &id, &used) && used >= limit * AIR_TENTH_MS) over++;
+  char text[16];
+  formatAirLimit(text, sizeof(text));
+  size_t len = snprintf(reply, FILTER_REPLY_SIZE, "> Air gate: %s, limit %s, dropped %lu, over limit %d",
+                        _pq.air.gate ? "on" : "off", text, (unsigned long)_pqc.air, over);
+  for (int i = 0; i < over && len + 7 <= FILTER_REPLY_SIZE; i++) {
+    if (!_air.top(i, now, &id, &used)) break;
+    len += snprintf(reply + len, FILTER_REPLY_SIZE - len, "%s%04X", i == 0 ? ": " : ", ", (unsigned)id);
+  }
+}
+
+// filter air [gate on|off | limit <1-100|auto> | clear]
+void Filter::handleAirCommand(FILESYSTEM* fs, const char** parts, int n, char* reply) {
+  static const char HELP[] = "> filter air [ gate on|off | limit <1-100 | auto> | clear ]";
+  if (n == 2) {
+    formatAir(reply);
+    return;
+  }
+  const char* arg = parts[2];
+  const char* value = n >= 4 ? parts[3] : nullptr;
+  if (strcmp(arg, "gate") == 0) {
+    if (value != nullptr) {
+      bool on = strcmp(value, "on") == 0;
+      if (!on && strcmp(value, "off") != 0) {
+        strcpy(reply, HELP);
+        return;
+      }
+      _pq.air.gate = on;
+      savePq(fs);
+    }
+    if (_pq.air.gate && airLimit() == 0) {
+      strcpy(reply, "> Filter: air gate on, but this frequency has no limit: set 'filter air limit <1-100>'");
+    } else {
+      sprintf(reply, "> Filter: air gate %s", _pq.air.gate ? "on" : "off");
+    }
+  } else if (strcmp(arg, "limit") == 0) {
+    if (value != nullptr) {
+      bool is_auto = strcmp(value, "auto") == 0;
+      long limit = is_auto ? AIR_LIMIT_AUTO : pqNumber(value);
+      if (!is_auto && (limit < 1 || limit > AIR_LIMIT_MAX)) {
+        strcpy(reply, "> Filter: error air limit is auto or 1-100");
+        return;
+      }
+      _pq.air.limit = (uint8_t)limit;
+      savePq(fs);
+    }
+    char text[16];
+    formatAirLimit(text, sizeof(text));
+    bool is_auto = _pq.air.limit == AIR_LIMIT_AUTO;
+    sprintf(reply, "> Filter: air limit %s%s%s", is_auto ? "auto (" : "", text, is_auto ? ")" : "");
+  } else if (strcmp(arg, "clear") == 0) {
+    _air.clear();
+    strcpy(reply, "> Filter: air meter cleared");
+  } else {
+    strcpy(reply, HELP);
+  }
+}
+
+// filter forged [list [from] | clear | add <hash,...> | remove <hash,...> | run <2-8>]
+void Filter::handleForgedCommand(FILESYSTEM* fs, const char** parts, int n, char* reply) {
+  static const char HELP[] =
+      "> filter forged [ list [from] | clear | add <hash,hash,...> | remove <hash,...> | run <2-8> ]";
+  if (n == 2) {
+    strcpy(reply, HELP);
+    return;
+  }
+  const char* arg = parts[2];
+  ForgedPrefs& p = _pq.forged;
+  if (strcmp(arg, "list") == 0) {
+    long from = n >= 4 ? pqNumber(parts[3]) : 1;
+    FilterForged::formatList(reply, FILTER_REPLY_SIZE, p, from < 1 ? 1 : from);
+  } else if (strcmp(arg, "clear") == 0) {
+    FilterForged::clear(p);
+    savePq(fs);
+    strcpy(reply, "> Filter: forged list cleared");
+  } else if (strcmp(arg, "run") == 0) {
+    long run = n >= 4 ? pqNumber(parts[3]) : p.run;
+    if (run < FILTER_FORGED_RUN_MIN || run > FILTER_FORGED_RUN_MAX) {
+      strcpy(reply, "> Filter: error forged run is 2-8");
+      return;
+    }
+    if (n >= 4) {
+      p.run = (uint8_t)run;
+      savePq(fs);
+    }
+    sprintf(reply, "> Filter: forged run %u", (unsigned)p.run);
+  } else if ((strcmp(arg, "add") == 0 || strcmp(arg, "remove") == 0) && n == 4) {   // n > 4: a list with spaces
+    bool add = strcmp(arg, "add") == 0;
+    int other;
+    if (!FilterForged::valid(parts[3])) {
+      strcpy(reply, "> Filter: error forged hash is 4 or 6 hex digits, comma separated");
+      return;
+    }
+    int changed = add ? FilterForged::add(p, parts[3], &other) : FilterForged::remove(p, parts[3], &other);
+    if (changed < 0) {
+      snprintf(reply, FILTER_REPLY_SIZE, "> Filter: error forged list is full (%d/%d), nothing added",
+               FilterForged::count(p), FILTER_FORGED_COUNT);
+      return;
+    }
+    if (changed > 0) savePq(fs);
+    snprintf(reply, FILTER_REPLY_SIZE, "> Filter: forged %s %d, %s listed %d, total %d/%d", add ? "added" : "removed",
+             changed, add ? "already" : "not", other, FilterForged::count(p), FILTER_FORGED_COUNT);
+  } else {
+    strcpy(reply, HELP);
+  }
+}
+
+void Filter::formatPathFirst(char* reply) const {
+  if (_pq.path_first == 0) {
+    strcpy(reply, "> Filter: path match any hop");
+  } else {
+    sprintf(reply, "> Filter: path match first %u hop%s", (unsigned)_pq.path_first, _pq.path_first == 1 ? "" : "s");
+  }
+}
+
+// Under `filter stats path`: what the first-hops mode let through.
+void Filter::appendPathFirstStats(char* reply) const {
+  if (_pq.path_first == 0) return;
+  char line[72];
+  int n = snprintf(line, sizeof(line), "\n  First %u hop%s: relayed %lu with a match further on", (unsigned)_pq.path_first,
+                   _pq.path_first == 1 ? "" : "s", (unsigned long)_pqc.path_later);
+  if (strlen(reply) + n < FILTER_REPLY_SIZE) strcat(reply, line);
+}
+
 // Handles the PQ-mesh commands; false leaves the command to the DMC filter.
 bool Filter::handlePqCommand(FILESYSTEM* fs, const char** parts, int n, char* reply) {
   if (n < 2) return false;
@@ -552,6 +806,11 @@ bool Filter::handlePqCommand(FILESYSTEM* fs, const char** parts, int n, char* re
   if (strcmp(a, "watch") == 0) {
     _pq_stale = true;
     return false;
+  }
+
+  if (n == 3 && strcmp(a, "help") == 0 && strcmp(b, "pq") == 0) {
+    strcpy(reply, PQ_HELP);
+    return true;
   }
 
   // filter profile [apply]
@@ -656,6 +915,63 @@ bool Filter::handlePqCommand(FILESYSTEM* fs, const char** parts, int n, char* re
   }
   if (strcmp(a, "stats") == 0 && n == 3 && strcmp(b, "pq") == 0) {
     formatPqStats(reply);
+    return true;
+  }
+
+  if (strcmp(a, "stats") == 0 && n == 3 && strcmp(b, "loop") == 0) {
+    snprintf(reply, FILTER_REPLY_SIZE, "> Loop check %s: dropped %lu", _pq.loop_check ? "on" : "off",
+             (unsigned long)_pqc.loop);
+    return true;
+  }
+  if (strcmp(a, "stats") == 0 && n == 3 && strcmp(b, "forged") == 0) {
+    if (FilterForged::count(_pq.forged) == 0) {
+      strcpy(reply, "> Filter: forged list empty, inactive");
+    } else {
+      snprintf(reply, FILTER_REPLY_SIZE, "> Forged: %d hashes, run %u, dropped %lu", FilterForged::count(_pq.forged),
+               (unsigned)_pq.forged.run, (unsigned long)_pqc.forged);
+    }
+    return true;
+  }
+  if (strcmp(a, "air") == 0) {
+    handleAirCommand(fs, parts, n, reply);
+    return true;
+  }
+  if (strcmp(a, "forged") == 0) {
+    handleForgedCommand(fs, parts, n, reply);
+    return true;
+  }
+
+  // filter loop [on | off]
+  if (strcmp(a, "loop") == 0) {
+    if (n > 3 || (n == 3 && strcmp(b, "on") != 0 && strcmp(b, "off") != 0)) {
+      strcpy(reply, "> Filter: syntax error 'filter loop <on | off>'");
+      return true;
+    }
+    if (n == 3) {
+      _pq.loop_check = strcmp(b, "on") == 0;
+      savePq(fs);
+    }
+    sprintf(reply, "> Filter: loop check %s", _pq.loop_check ? "on" : "off");
+    return true;
+  }
+
+  // filter path first [<1-3> | off]
+  if (strcmp(a, "path") == 0 && n >= 3 && strcmp(b, "first") == 0) {
+    long first = n < 4 ? _pq.path_first : strcmp(parts[3], "off") == 0 ? 0 : pqNumber(parts[3]);
+    if (first < 0 || first > FILTER_PATH_FIRST_MAX) {
+      strcpy(reply, "> Filter: error path first is 1-3 or off");
+      return true;
+    }
+    if (n >= 4) {
+      _pq.path_first = (uint8_t)first;
+      savePq(fs);
+    }
+    formatPathFirst(reply);
+    return true;
+  }
+
+  if (strcmp(a, "stats") == 0 && n == 4 && strcmp(b, "air") == 0 && strcmp(parts[3], "gate") == 0) {
+    formatAirGateStats(reply);
     return true;
   }
 
@@ -868,13 +1184,13 @@ bool Filter::handlePqCommand(FILESYSTEM* fs, const char** parts, int n, char* re
                (unsigned long)_pqc.advert_future);
     } else if (n == 4 && (strcmp(parts[3], "on") == 0 || strcmp(parts[3], "off") == 0)) {
       _pq.advert_time = strcmp(parts[3], "on") == 0;
-      if (!_pq.advert_time) _aclock.clear();
+      if (!_pq.advert_time) _advtime.clear();
       savePq(fs);
       onOff(reply, "advert time check", _pq.advert_time);
     } else if (n == 4) {
       long m = pqNumber(parts[3]);
-      if (m < 1 || m > PQ_MAX_MINUTES) {
-        strcpy(reply, "> Filter: error <skew minutes> range is 1-1440");
+      if (m < 1 || m > ADVTIME_SKEW_MAX) {
+        strcpy(reply, "> Filter: error <skew minutes> range is 1-10080");
       } else {
         _pq.advert_skew_mins = (uint16_t)m;
         savePq(fs);
