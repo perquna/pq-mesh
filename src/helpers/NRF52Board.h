@@ -66,7 +66,9 @@ public:
   uint32_t getResetReason() const override;
   uint8_t getShutdownReason() const override;
 
-  // The watchdog only counts while the CPU is awake, so idle sleep never trips it.
+  // The watchdog keeps counting while the CPU idles, else a blocked loop task
+  // (the CPU then sleeps in the idle task) never trips it. The FreeRTOS tick ends
+  // sleep() long before the timeout, so the loop always feeds it in time.
   void startWatchdog(uint32_t timeout_secs);
   void feedWatchdog() { if (NRF_WDT->RUNSTATUS) NRF_WDT->RR[0] = WDT_RR_RR_Reload; }
 
