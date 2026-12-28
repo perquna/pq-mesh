@@ -1055,6 +1055,118 @@ TEST_F(PqFilterTest, HelpPqAndStatsPqFit) {
   EXPECT_LT(run("filter stats pq").size(), (size_t)FILTER_REPLY_SIZE);
 }
 
+// ---- pq3.4: hop limits per scope ----------------------------------------------
+
+// Where pq3.3 files end (their last byte is padding).
+static_assert(offsetof(PqPrefs, scope_hops) == 1278, "the pq3.3 part of PqPrefs moved");
+
+TEST_F(PqFilterTest, ScopeHopsHoldEveryTypeOfThatScopeOnly) {
+  run("filter rate 5 0 60");
+  EXPECT_EQ("> Filter: OK", run("filter hops scope eu * 3"));
+  const uint8_t types[] = { PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_RESPONSE, PAYLOAD_TYPE_TXT_MSG, PAYLOAD_TYPE_ACK,
+                            PAYLOAD_TYPE_GRP_TXT, PAYLOAD_TYPE_GRP_DATA, PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_PATH };
+  for (uint8_t t : types) {
+    filter->setPacketRegion("eu");
+    EXPECT_TRUE(pass(make(ROUTE_TYPE_TRANSPORT_FLOOD, t, 2))) << (int)t;
+    EXPECT_FALSE(pass(make(ROUTE_TYPE_TRANSPORT_FLOOD, t, 3))) << (int)t;
+    filter->setPacketRegion("lt");
+    EXPECT_TRUE(pass(make(ROUTE_TYPE_TRANSPORT_FLOOD, t, 3))) << (int)t;
+  }
+  EXPECT_EQ("[SCOPE MAX_HOPS]\neu: * 3, drops 8", run("filter hops scope"));
+  EXPECT_TRUE(contains(run("filter stats pq"), "scope hops 8"));
+}
+
+TEST_F(PqFilterTest, ScopeHopsLeaveUnscopedAndRoutedPacketsAlone) {
+  run("filter hops scope eu * 0");
+  filter->setPacketRegion("*");
+  EXPECT_TRUE(pass(make(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, 5)));
+  filter->setPacketRegion("eu");
+  EXPECT_TRUE(pass(make(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_TXT_MSG, 5)));
+  EXPECT_TRUE(pass(make(ROUTE_TYPE_TRANSPORT_DIRECT, PAYLOAD_TYPE_TXT_MSG, 5)));
+  EXPECT_FALSE(pass(make(ROUTE_TYPE_TRANSPORT_FLOOD, PAYLOAD_TYPE_TXT_MSG, 0)));
+}
+
+TEST_F(PqFilterTest, ScopeHopsATypeBeatsTheStarAndTheLowestLimitCounts) {
+  run("filter hops scope eu * 2");
+  run("filter hops scope eu 02 5");
+  filter->setPacketRegion("eu");
+  EXPECT_TRUE(pass(make(ROUTE_TYPE_TRANSPORT_FLOOD, PAYLOAD_TYPE_TXT_MSG, 4)));
+  EXPECT_FALSE(pass(make(ROUTE_TYPE_TRANSPORT_FLOOD, PAYLOAD_TYPE_TXT_MSG, 5)));
+  EXPECT_FALSE(pass(make(ROUTE_TYPE_TRANSPORT_FLOOD, PAYLOAD_TYPE_PATH, 2)));
+  run("filter hops 02 1");
+  EXPECT_FALSE(pass(make(ROUTE_TYPE_TRANSPORT_FLOOD, PAYLOAD_TYPE_TXT_MSG, 1))) << "filter hops still applies";
+  run("filter hops 02 8");
+  run("filter hops scope eu 02 off");
+  EXPECT_FALSE(pass(make(ROUTE_TYPE_TRANSPORT_FLOOD, PAYLOAD_TYPE_TXT_MSG, 2))) << "back to the star";
+}
+
+TEST_F(PqFilterTest, ScopeHopsAdvertsAndWrappedTypes) {
+  run("filter advert 0");
+  run("filter hops scope eu 04 1");
+  run("filter hops scope eu 02 1");
+  run("filter multipart on");
+  filter->setPacketRegion("eu");
+  mesh::Packet a = advert(1, NOW_2026, 1);
+  a.header = (a.header & ~PH_ROUTE_MASK) | ROUTE_TYPE_TRANSPORT_FLOOD;
+  a.transport_codes[0] = 0x1234;
+  EXPECT_FALSE(pass(a));
+  mesh::Packet m = make(ROUTE_TYPE_TRANSPORT_FLOOD, PAYLOAD_TYPE_MULTIPART, 1);
+  m.payload[0] = 0x10 | PAYLOAD_TYPE_TXT_MSG;
+  EXPECT_FALSE(pass(m));
+}
+
+// `region put #eu` stores the '#'; rules match with or without it.
+TEST_F(PqFilterTest, RegionNamesMatchWithAndWithoutTheHash) {
+  run("filter rate 5 0 60");
+  run("filter hops scope #eu * 3");
+  EXPECT_TRUE(contains(run("filter hops scope"), "\neu: * 3"));
+  run("filter channel scope #lt lt");
+  filter->setPacketRegion("#eu");
+  EXPECT_FALSE(pass(make(ROUTE_TYPE_TRANSPORT_FLOOD, PAYLOAD_TYPE_TXT_MSG, 3)));
+  filter->setPacketRegion("#lt");
+  EXPECT_TRUE(pass(groupText("#lt", ROUTE_TYPE_TRANSPORT_FLOOD)));
+}
+
+TEST_F(PqFilterTest, ScopeHopsCommands) {
+  EXPECT_EQ("[SCOPE MAX_HOPS]\nnone (same as filter hops)", run("filter hops scope"));
+  EXPECT_TRUE(contains(run("filter hops scope eu"), "> filter hops scope ["));
+  EXPECT_TRUE(contains(run("filter hops scope eu 3"), "> filter hops scope ["));
+  EXPECT_EQ("> Filter: error <type> range is 0-11, or * for all", run("filter hops scope eu 12 3"));
+  EXPECT_EQ("> Filter: error <max_hops> range is 0-64, or off", run("filter hops scope eu * 65"));
+  EXPECT_TRUE(contains(run("filter hops scope * 02 3"), "error <region>"));
+  EXPECT_TRUE(contains(run("filter hops scope eu,lt 02 3"), "error <region>"));
+  EXPECT_EQ("> Filter: error no hop limits for this region", run("filter hops scope eu off"));
+  for (int i = 0; i < PQ_SCOPE_HOPS; i++) {
+    std::string c = "filter hops scope r" + std::to_string(i) + " * 3";
+    EXPECT_EQ("> Filter: OK", run(c.c_str()));
+  }
+  EXPECT_EQ("> Filter: error at most 6 regions with hop limits", run("filter hops scope eu * 3"));
+  EXPECT_EQ("> Filter: OK", run("filter hops scope r2 off"));
+  EXPECT_EQ("> Filter: OK", run("filter hops scope r3 * off"));   // its last limit frees the slot
+  EXPECT_EQ("> Filter: OK", run("filter hops scope eu 04 1"));
+  std::string l = run("filter hops scope");
+  EXPECT_TRUE(contains(l, "eu: 04 1, drops 0"));
+  EXPECT_FALSE(contains(l, "r2"));
+  EXPECT_FALSE(contains(l, "r3"));
+  EXPECT_LT(l.size(), (size_t)FILTER_REPLY_SIZE);
+}
+
+TEST_F(PqFilterTest, ScopeHopsSurviveARebootAndUpgradesStartWithoutThem) {
+  run("filter loop on");
+  run("filter hops scope eu * 3");
+  reload();
+  EXPECT_TRUE(contains(run("filter hops scope"), "eu: * 3"));
+  std::vector<uint8_t>& raw = fs.raw(PQ_PREFS_FILE);
+  raw.resize(offsetof(PqPrefs, scope_hops));   // what pq3.3 wrote
+  raw.back() = 0x5A;                           // its padding byte
+  reload();
+  EXPECT_EQ("> Filter: loop check on", run("filter loop"));
+  EXPECT_TRUE(contains(run("filter hops scope"), "none"));
+  run("filter hops scope eu * 3");
+  run("filter reset");
+  EXPECT_TRUE(contains(run("filter hops scope"), "none"));
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
