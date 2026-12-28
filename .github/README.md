@@ -24,6 +24,7 @@ app.
 | [Recommended profile](../docs/pqmesh_manual.md#recommended-profile) | Good settings in one go; on by itself on a fresh install | `filter profile apply` |
 | [Dry-run](../docs/pqmesh_manual.md#dry-run) | Count what would be dropped, drop nothing | `filter dryrun on` |
 | [Hop limits](../docs/pqmesh_manual.md#hop-limits) | How far each packet type travels, stricter without a region | `filter hops`, `filter hops unscoped` |
+| [Hop limits per scope](../docs/pqmesh_manual.md#hop-limits-per-scope) | Stops one region's floods from travelling too far | `filter hops scope` |
 | [Flow limits](../docs/pqmesh_manual.md#flow-limits) | A budget per sender and target | `filter flow` |
 | [Login sweeps](../docs/pqmesh_manual.md#login-sweeps) | Slows bots that log in to every repeater | `filter flow sweep` |
 | [Unanswered requests](../docs/pqmesh_manual.md#unanswered-requests) and [messages](../docs/pqmesh_manual.md#unanswered-direct-messages) | Holds back polling and messages nobody answers | `filter flow dead`, `filter flow dead txt` |

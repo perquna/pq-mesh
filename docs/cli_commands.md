@@ -467,6 +467,8 @@ All off by default; they act only while `filter on`, count without dropping in d
 - `filter profile` — show the recommended profile; `filter profile apply` — replace every filter setting with it, and turn on `powersaving` and a daily GPS fix where the board has them (release builds apply it on a fresh install)
 - `filter hops unscoped` — list the hop limits for unscoped floods
 - `filter hops unscoped <type> <max_hops|off>`
+- `filter hops scope` — list the hop limits per scope
+- `filter hops scope <region> <type|*> <max_hops|off>` / `filter hops scope <region> off` — hop limit for the floods of one region, `*` = every type; up to 6 regions
 - `filter multipart` / `filter multipart <on|off>` — MULTIPART must also pass the hop limits of the type it wraps
 - `filter key` — help; `filter key list`; `filter key clear`
 - `filter key add <hex> [secs]` / `filter key remove <hex>` — full-key rule for adverts (origin) and logins (sender)

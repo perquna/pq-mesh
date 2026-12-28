@@ -37,6 +37,8 @@
 #define PQ_CHANNEL_ONLY        8      // channels the allowlist keeps
 #define PQ_CHANNEL_NAME        24
 #define PQ_SCOPE_LIST          32
+#define PQ_SCOPE_HOPS          6      // scopes with hop limits of their own
+#define PQ_REGION_NAME         31     // as RegionEntry::name
 #define PQ_TX_MA               120    // TX current assumed by `filter stats power` until set
 #define PQ_TX_MA_MAX           2000
 
@@ -67,6 +69,14 @@ struct PqKeyRule {
 struct PqChannelRule {
   char name[PQ_CHANNEL_NAME];   // Public, #name or a watch-list label
   char scopes[PQ_SCOPE_LIST];
+};
+
+// Hop limits for the floods of one scope (region). PQ_HOPS_SAME = not set: a
+// type then follows `any`, and `any` follows `filter hops`.
+struct PqScopeHops {
+  char region[PQ_REGION_NAME];   // without a leading '#'; "" = empty slot
+  uint8_t any;                   // every type without a limit of its own
+  uint8_t max[PAYLOAD_TYPE_COUNT];
 };
 
 // Persisted on its own in PQ_PREFS_FILE as a raw blob, like FilterPrefs:
@@ -104,11 +114,15 @@ struct PqPrefs {
   uint8_t path_first = 0;               // `filter path` looks at the first hops only, 0 = all
   AirPrefs air;                         // airtime per neighbour, 2 bytes
   ForgedPrefs forged;                   // made-up hops, 387 bytes
+  uint8_t end33 = 0;                    // where pq3.3 files have a byte of padding, never read
+  // pq3.4
+  PqScopeHops scope_hops[PQ_SCOPE_HOPS] = {};
 };
 
 // Counters, kept apart from FilterStat::Counters; reset with the others.
 struct PqCounters {
   uint32_t unscoped[PAYLOAD_TYPE_COUNT] = {};
+  uint32_t scope_hops[PQ_SCOPE_HOPS] = {};
   uint32_t multipart = 0;
   uint32_t key[PQ_KEY_COUNT] = {};
   uint32_t sweep = 0;
@@ -143,6 +157,64 @@ namespace Pq {
     if (!pqUnscopedFlood(p) || type >= PAYLOAD_TYPE_COUNT) return false;
     uint8_t max = prefs.hops_unscoped[type];
     return max != PQ_HOPS_SAME && p->getPathHashCount() >= max;
+  }
+
+  // ---- hop limits per scope --------------------------------------------------
+
+  // Region names may be stored with a leading '#'; rules leave it out.
+  inline const char* bareRegion(const char* name) { return name != nullptr && name[0] == '#' ? name + 1 : name; }
+
+  inline int findScopeHops(const PqPrefs& prefs, const char* region) {
+    region = bareRegion(region);
+    if (region == nullptr || region[0] == '\0') return -1;
+    for (int i = 0; i < PQ_SCOPE_HOPS; i++) {
+      if (strcmp(prefs.scope_hops[i].region, region) == 0) return i;
+    }
+    return -1;
+  }
+
+  // The slot whose limit a scoped flood of `type` has reached, or -1.
+  inline int overScopeHops(const PqPrefs& prefs, const mesh::Packet* p, uint8_t type, const char* region) {
+    if (type >= PAYLOAD_TYPE_COUNT || pqUnscopedFlood(p)) return -1;
+    int i = findScopeHops(prefs, region);
+    if (i < 0) return -1;
+    uint8_t max = prefs.scope_hops[i].max[type];
+    if (max == PQ_HOPS_SAME) max = prefs.scope_hops[i].any;
+    return max != PQ_HOPS_SAME && p->getPathHashCount() >= max ? i : -1;
+  }
+
+  // A region name as typed, '#' in front allowed. "*" and "scoped" have a
+  // meaning of their own elsewhere, so they are refused.
+  inline bool validRegionName(const char* s) {
+    s = bareRegion(s);
+    if (s == nullptr || s[0] == '\0' || strlen(s) >= PQ_REGION_NAME) return false;
+    if (strcmp(s, "scoped") == 0 || strcmp(s, "unscoped") == 0 || strcmp(s, "none") == 0) return false;
+    return strpbrk(s, "*,") == nullptr;
+  }
+
+  // Sets one limit (`type` -1 = any). A slot without limits left is freed.
+  // Returns the slot, or -1 when all are in use. `max` PQ_HOPS_SAME = off.
+  inline int setScopeHops(PqPrefs& prefs, const char* region, int type, uint8_t max) {
+    int i = findScopeHops(prefs, region);
+    if (i < 0) {
+      if (max == PQ_HOPS_SAME) return 0;   // nothing to remove
+      for (int j = 0; j < PQ_SCOPE_HOPS && i < 0; j++) {
+        if (prefs.scope_hops[j].region[0] == '\0') i = j;
+      }
+      if (i < 0) return -1;
+      PqScopeHops& s = prefs.scope_hops[i];
+      memset(&s, 0, sizeof(s));
+      strncpy(s.region, bareRegion(region), PQ_REGION_NAME - 1);
+      s.any = PQ_HOPS_SAME;
+      memset(s.max, PQ_HOPS_SAME, sizeof(s.max));
+    }
+    PqScopeHops& s = prefs.scope_hops[i];
+    if (type < 0) s.any = max;
+    else s.max[type] = max;
+    bool used = s.any != PQ_HOPS_SAME;
+    for (int t = 0; t < PAYLOAD_TYPE_COUNT; t++) used = used || s.max[t] != PQ_HOPS_SAME;
+    if (!used) memset(&s, 0, sizeof(s));
+    return i;
   }
 
   // The payload type a MULTIPART packet wraps, or 0xFF when it has none.
@@ -572,5 +644,14 @@ namespace Pq {
     p.air.gate = p.air.gate ? 1 : 0;
     if (p.air.limit > AIR_LIMIT_MAX) p.air.limit = AIR_LIMIT_AUTO;
     FilterForged::sanitize(p.forged);
+    p.end33 = 0;
+    for (int i = 0; i < PQ_SCOPE_HOPS; i++) {
+      PqScopeHops& s = p.scope_hops[i];
+      s.region[PQ_REGION_NAME - 1] = '\0';
+      if (s.any > 64) s.any = PQ_HOPS_SAME;
+      for (int t = 0; t < PAYLOAD_TYPE_COUNT; t++) {
+        if (s.max[t] > 64) s.max[t] = PQ_HOPS_SAME;
+      }
+    }
   }
 }

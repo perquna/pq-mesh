@@ -16,6 +16,7 @@ Every reply, limit and detail is in the
 | Try a setting without dropping anything | [Dry-run](#dry-run) |
 | See what the filter does | [Statistics](#statistics) |
 | Limit how far a type of packet travels | [Hop limits](#hop-limits) |
+| Keep the traffic of one region from travelling too far | [Hop limits per scope](#hop-limits-per-scope) |
 | Stop one sender from flooding | [Flow limits](#flow-limits) |
 | Stop bots that poll or log in everywhere | [Login sweeps](#login-sweeps), [unanswered requests](#unanswered-requests) |
 | Stop messages to a contact that is gone | [Unanswered direct messages](#unanswered-direct-messages) |
@@ -110,6 +111,31 @@ unscoped adverts, and the third removes that limit again.
 To stop flooded direct messages completely, use `filter hops 02 0`. Messages
 over a known route still pass, but **two people who have no route yet can't
 find each other through this repeater**. `filter hops unscoped 02 2` is milder.
+
+### Hop limits per scope
+
+Some users set a wide region as the default scope in their companion, so
+everything they send floods far. This limits one scope and leaves the others
+alone.
+
+```text
+filter hops scope eu * 3
+filter hops scope eu 04 1
+filter hops scope eu off
+```
+
+The first line stops every flood with scope `eu` after 3 hops: direct messages,
+channels, adverts, logins and replies. The second sets a lower limit for its
+adverts. The third removes all limits for `eu`.
+
+- **Direct messages over a known route still go any distance.** Finding a new
+  contact further away than the limit no longer works with that scope.
+- The region must be on this repeater's list (`region`). Floods of regions that
+  are not on it are never relayed anyway.
+- A limit counts for `eu` only, not for regions below it such as `lt`.
+- Each repeater limits only what it relays itself, so set it on several.
+
+`filter hops scope` shows the limits and how much they dropped.
 
 ### Flow limits
 

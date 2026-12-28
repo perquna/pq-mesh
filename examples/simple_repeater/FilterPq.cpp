@@ -14,10 +14,12 @@ static const char PQ_KEY_HELP[] =
 static const char PQ_CHANNEL_SCOPE_HELP[] =
     "> filter channel scope [ [hash] <channel> <region,...|*|scoped|none> | [hash] <channel> off ]";
 static const char PQ_HELP[] =
-    "> filter [profile|air|loop|forged|path first|hops unscoped|key|channel scope|channel only|flow unknown|advert time|"
-    "discover|lowbat|power|stats pq]";
+    "> filter [profile|air|loop|forged|path first|hops unscoped|hops scope|key|channel scope|channel only|flow unknown|"
+    "advert time|discover|lowbat|power|stats pq]";
 static const char PQ_CHANNEL_ONLY_HELP[] =
     "> filter channel only [ <channel,...> | off ]";
+static const char PQ_SCOPE_HOPS_HELP[] =
+    "> filter hops scope [ <region> [ <type|*> <max_hops|off> | off ] ]";
 static const char PQ_CHANNEL_UNKNOWN[] =
     "> Filter: error channel is Public, #name or a watch label";
 
@@ -131,7 +133,7 @@ bool Filter::hashOnlyHit(const mesh::Packet* packet, const char* name, const uin
   return false;
 }
 
-// Flood checks after the DMC hop limit: low battery, unscoped hop limits, the wrapped type
+// Flood checks after the DMC hop limit: low battery, unscoped and per-scope hop limits, the wrapped type
 // of MULTIPART, channel scope rules and the allowlist, and the advert clock.
 bool Filter::pqFlood(const mesh::Packet* packet, uint8_t type) {
   if (isLow() && (type == PAYLOAD_TYPE_ADVERT || (Pq::pqUnscopedFlood(packet) && packet->getPathHashCount() >= 1))) {
@@ -144,10 +146,17 @@ bool Filter::pqFlood(const mesh::Packet* packet, uint8_t type) {
     return true;
   }
 
+  int scope = Pq::overScopeHops(_pq, packet, type, _region);
+  if (scope >= 0) {
+    Pq::bump(_pqc.scope_hops[scope]);
+    return true;
+  }
+
   if (_pq.multipart) {
     uint8_t inner = Pq::multipartInner(packet);
     if (inner != 0xFF && (packet->getPathHashCount() >= _prefs.payload_prefs[inner].hops_max ||
-                          Pq::overUnscopedHops(_pq, packet, inner))) {
+                          Pq::overUnscopedHops(_pq, packet, inner) ||
+                          Pq::overScopeHops(_pq, packet, inner, _region) >= 0)) {
       Pq::bump(_pqc.multipart);
       return true;
     }
@@ -419,12 +428,80 @@ void Filter::formatOnly(char* reply) const {
 }
 
 // Drops per policy; the ones at zero are left out so the reply fits.
+// "[SCOPE MAX_HOPS]", then per scope "eu: * 3, 04 1, drops 12".
+void Filter::formatScopeHops(char* reply) const {
+  FilterStat::Buf b(reply, FILTER_REPLY_SIZE);
+  b.add("[SCOPE MAX_HOPS]");
+  bool any = false;
+  for (int i = 0; i < PQ_SCOPE_HOPS; i++) {
+    const PqScopeHops& s = _pq.scope_hops[i];
+    if (s.region[0] == '\0') continue;
+    any = true;
+    b.add("\n%s:", s.region);
+    if (s.any != PQ_HOPS_SAME) b.add(" * %u,", (unsigned)s.any);
+    for (int t = 0; t < PAYLOAD_TYPE_COUNT; t++) {
+      if (s.max[t] != PQ_HOPS_SAME) b.add(" %02d %u,", t, (unsigned)s.max[t]);
+    }
+    b.add(" drops %lu", (unsigned long)_pqc.scope_hops[i]);
+  }
+  if (!any) b.add("\nnone (same as filter hops)");
+  b.markTruncated("..");
+}
+
+// filter hops scope [<region> [<type|*> <max_hops|off> | off]]
+void Filter::handleScopeHopsCommand(FILESYSTEM* fs, const char** parts, int n, char* reply) {
+  if (n == 3) {
+    formatScopeHops(reply);
+    return;
+  }
+  bool clear = n == 5 && strcmp(parts[4], "off") == 0;
+  if (!clear && n != 6) {
+    strcpy(reply, PQ_SCOPE_HOPS_HELP);
+    return;
+  }
+  if (!Pq::validRegionName(parts[3])) {
+    strcpy(reply, "> Filter: error <region> is one region name; for floods without one use 'filter hops unscoped'");
+    return;
+  }
+  int slot = Pq::findScopeHops(_pq, parts[3]);
+  if (clear) {
+    if (slot < 0) {
+      strcpy(reply, "> Filter: error no hop limits for this region");
+      return;
+    }
+    memset(&_pq.scope_hops[slot], 0, sizeof(_pq.scope_hops[slot]));
+  } else {
+    bool any = strcmp(parts[4], "*") == 0;
+    long type = any ? -1 : pqNumber(parts[4]);
+    long max = strcmp(parts[5], "off") == 0 ? PQ_HOPS_SAME : pqNumber(parts[5]);
+    if (!any && (type < 0 || type >= PAYLOAD_TYPE_COUNT)) {
+      strcpy(reply, "> Filter: error <type> range is 0-11, or * for all");
+      return;
+    }
+    if (max != PQ_HOPS_SAME && (max < 0 || max > 64)) {
+      strcpy(reply, "> Filter: error <max_hops> range is 0-64, or off");
+      return;
+    }
+    int set = Pq::setScopeHops(_pq, parts[3], (int)type, (uint8_t)max);
+    if (set < 0) {
+      snprintf(reply, FILTER_REPLY_SIZE, "> Filter: error at most %d regions with hop limits", PQ_SCOPE_HOPS);
+      return;
+    }
+    if (slot < 0) slot = set;
+    else if (_pq.scope_hops[slot].region[0] != '\0') slot = -1;   // still in use: keep its counter
+  }
+  if (slot >= 0) _pqc.scope_hops[slot] = 0;
+  savePq(fs);
+  strcpy(reply, "> Filter: OK");
+}
+
 void Filter::formatPqStats(char* reply) const {
-  uint32_t unscoped = 0, keys = 0;
+  uint32_t unscoped = 0, keys = 0, scope_hops = 0;
+  for (int i = 0; i < PQ_SCOPE_HOPS; i++) scope_hops += _pqc.scope_hops[i];
   for (int i = 0; i < PAYLOAD_TYPE_COUNT; i++) unscoped += _pqc.unscoped[i];
   for (int i = 0; i < PQ_KEY_COUNT; i++) keys += _pqc.key[i];
   const struct { const char* name; uint32_t n; } list[] = {
-    { "unscoped", unscoped }, { "multipart", _pqc.multipart }, { "key", keys }, { "sweep", _pqc.sweep },
+    { "unscoped", unscoped }, { "scope hops", scope_hops }, { "multipart", _pqc.multipart }, { "key", keys }, { "sweep", _pqc.sweep },
     { "dead", _pqc.dead }, { "dead txt", _pqc.dead_txt }, { "unknown", _pqc.unknown }, { "lowbat", _pqc.lowbat },
     { "loop", _pqc.loop }, { "forged", _pqc.forged }, { "air", _pqc.air },
     { "discover", _pqc.discover }, { "scope", _pqc.channel_scope }, { "only", _pqc.channel_only },
@@ -846,6 +923,12 @@ bool Filter::handlePqCommand(FILESYSTEM* fs, const char** parts, int n, char* re
     } else {
       strcpy(reply, "> Filter: syntax error 'filter hops unscoped [<type> <max_hops|off>]'");
     }
+    return true;
+  }
+
+  // filter hops scope ...
+  if (strcmp(a, "hops") == 0 && strcmp(b, "scope") == 0) {
+    handleScopeHopsCommand(fs, parts, n, reply);
     return true;
   }
 

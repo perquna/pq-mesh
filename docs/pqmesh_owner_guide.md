@@ -16,7 +16,7 @@ Check the version:
 
 ```text
 ver
-> v1.19.0-pq3.3-dutchmeshcore.nl-…
+> v1.19.0-pq3.4-dutchmeshcore.nl-…
 ```
 
 ## 2. That's it: the recommended profile is on

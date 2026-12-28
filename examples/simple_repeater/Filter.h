@@ -162,6 +162,8 @@ class Filter {
   bool savePq(FILESYSTEM *fs) const;
   bool handlePqCommand(FILESYSTEM *fs, const char **parts, int n, char *reply);
   void formatUnscopedHops(char *reply) const;
+  void formatScopeHops(char *reply) const;
+  void handleScopeHopsCommand(FILESYSTEM *fs, const char **parts, int n, char *reply);
   void formatKeys(char *reply) const;
   void formatScopes(char *reply) const;
   void formatOnly(char *reply) const;
@@ -253,7 +255,7 @@ public:
   }
   // The region the packet about to be checked arrived in ("*" for an
   // unscoped flood), or nullptr; MyMesh sets it just before allowPacketForward.
-  void setPacketRegion(const char *name) { _region = name; }
+  void setPacketRegion(const char *name) { _region = Pq::bareRegion(name); }
   // False when the PQ discovery-reply limit holds this reply back.
   bool allowDiscoverReply();
   // The PQ-mesh recommended profile (FilterPq.cpp): applied by load() on a

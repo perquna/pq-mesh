@@ -13,6 +13,28 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Each entry
 says what changed for someone running the repeater, which commands are new,
 and whether anything existing behaves differently.
 
+## [pq3.4] - 2026-12-28
+
+Unit tests only so far: try it on a repeater you can reach first.
+
+**Upgrading keeps your settings.** Nothing new is switched on by itself, also
+not in the recommended profile. Coming from pq3.2 or older, read the pq3.3
+section below too.
+
+### Added
+- **Hop limits per scope:** `filter hops scope <region> <type|*> <max_hops|off>`.
+  `filter hops scope eu * 3` stops relaying every flood with scope `eu` after 3
+  hops: messages, channels, adverts, logins and replies. Other scopes, unscoped
+  floods and routed packets are not touched. A limit for one type goes before
+  the `*` limit. Up to 6 scopes. `filter hops scope` lists them with their drops.
+
+### Fixed
+- Channel scope rules did not match a region that was added with a `#` in front
+  (`region put #name`). They now match with or without it.
+
+### Going back to pq3.3
+Works: the older version ignores the scope limits.
+
 ## [pq3.3] - 2026-12-27
 
 Base: DMC `dmc-dev` at 0ecf6d4c, plus the DMC and MeshCore fixes listed below.
