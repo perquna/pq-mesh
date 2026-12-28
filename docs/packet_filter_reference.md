@@ -78,6 +78,7 @@ that setting actually dropped. See [Statistics](#statistics).
 | `filter loop` / `filter loop on\|off` | Drop floods that went round a loop of repeaters (see [Loop Check](#loop-check)) |
 | `filter forged list [from]` / `add <hash,...>` / `remove <hash,...>` / `clear` / `run <2-8>` | Drop channel spam with made-up hops (see [Made-Up Hops](#made-up-hops)) |
 | `filter discover` / `filter discover <max> <secs>` / `off` | Limit this repeater's discovery replies (see [Discovery replies](#discovery-replies)) |
+| `filter hops scope` / `filter hops scope <region> <type\|*> <max\|off>` / `filter hops scope <region> off` | Hop limits for one scope (see [Hop limits per scope](#hop-limits-per-scope)) |
 | `filter channel scope` / `filter channel scope [hash] <channel> <regions\|*\|scoped\|none>` / `[hash] <channel> off` | Per-channel scope rules (see [Channel scope rules](#channel-scope-rules)) |
 | `filter channel only` / `filter channel only <channel,...>` / `off` | Channel allowlist (see [Channel allowlist](#channel-allowlist)) |
 | `filter advert time` / `filter advert time on\|off\|<skew minutes>` | Replayed and future-dated adverts (see [Advert time check](#advert-time-check)) |
@@ -659,6 +660,36 @@ directly; with `0`, never. Typical use: keep unscoped requests and logins
 local while scoped ones travel further, where the per-flow limiter guards them.
 A region tag can be set by anyone, so it is not proof of anything; check
 what your users' apps send before using `0` or `1`.
+
+## Hop limits per scope
+
+Hop limits for the floods of one scope (region), on top of `filter hops`: the
+lowest limit counts. Unscoped floods, other scopes and routed packets are not
+touched.
+
+```text
+filter hops scope eu * 3
+filter hops scope eu 04 1
+filter hops scope
+> [SCOPE MAX_HOPS]
+eu: * 3, 04 1, drops 12
+```
+
+* `*` covers every packet type; a limit for one type goes before it, whether
+  lower or higher. `filter hops scope eu 02 off` puts that type back on `*`.
+* `filter hops scope eu off` removes every limit of that scope.
+* As in `filter hops`, a flood that already made `max` hops is not relayed; `0`
+  relays none.
+* Up to 6 scopes. The region name is matched exactly, with or without a leading
+  `#`; a parent region does not cover the regions below it.
+* Only regions on this repeater's `region` list can match. Floods of other
+  regions are dropped before the filter.
+* With `filter multipart on`, the type inside a MULTIPART packet counts too.
+* Limit `02`, `03` and `08` alike: they are the message, its confirmation and
+  the route back.
+* Drops are listed per scope here and as `scope hops` in `filter stats pq`.
+* The sender picks the scope, so this holds back wide default settings, not
+  someone who switches to another scope.
 
 ## Multipart check
 

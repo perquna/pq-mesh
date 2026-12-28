@@ -47,6 +47,7 @@ admin sessions get the airtime.
 ### Holds back floods
 
 - [Hop limits](manual.md#hop-limits) per packet type, stricter for floods without a region
+- [Hop limits per scope](manual.md#hop-limits-per-scope), for example 3 hops for one region
 - [Flow limits](manual.md#flow-limits) per sender and target
 - [Login sweeps](manual.md#login-sweeps) and [polling of dead nodes](manual.md#unanswered-requests)
 - [Messages nobody answers](manual.md#unanswered-direct-messages)
